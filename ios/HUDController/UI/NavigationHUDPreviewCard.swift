@@ -564,6 +564,59 @@ struct NavigationHUDPreviewCard: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
+
+            if state.mapModeSettings.mapAppearance == .custom {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Custom live-map color filter")
+                        .font(.caption.weight(.semibold))
+                    Text("Starts with Dark HUD values. Affects the CarPlay map image only; speed, turn instructions, and music keep their colors.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    tuningSlider(
+                        icon: "sun.max", title: "Brightness",
+                        value: Binding(
+                            get: { state.mapModeSettings.customMapBrightness },
+                            set: { state.mapModeSettings.customMapBrightness = $0 }
+                        ),
+                        range: -0.70...0.25, step: 0.01,
+                        format: { String(format: "%+.2f", $0) }
+                    )
+                    tuningSlider(
+                        icon: "circle.lefthalf.filled", title: "Contrast",
+                        value: Binding(
+                            get: { state.mapModeSettings.customMapContrast },
+                            set: { state.mapModeSettings.customMapContrast = $0 }
+                        ),
+                        range: 0.70...1.80, step: 0.02,
+                        format: { String(format: "%.2f×", $0) }
+                    )
+                    tuningSlider(
+                        icon: "drop.halffull", title: "Saturation",
+                        value: Binding(
+                            get: { state.mapModeSettings.customMapSaturation },
+                            set: { state.mapModeSettings.customMapSaturation = $0 }
+                        ),
+                        range: 0.0...1.60, step: 0.02,
+                        format: { String(format: "%.2f×", $0) }
+                    )
+                    tuningSlider(
+                        icon: "moon.stars", title: "Extra dimming",
+                        value: Binding(
+                            get: { state.mapModeSettings.customMapDimming },
+                            set: { state.mapModeSettings.customMapDimming = $0 }
+                        ),
+                        range: 0.0...0.50, step: 0.02,
+                        format: { String(format: "%.0f%%", $0 * 100) }
+                    )
+                    Button("Reset to Dark HUD values") {
+                        state.mapModeSettings.resetCustomMapFilter()
+                    }
+                    .font(.caption.weight(.medium))
+                    .buttonStyle(.bordered)
+                }
+                .padding(10)
+                .background(.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
+            }
         }
     }
 

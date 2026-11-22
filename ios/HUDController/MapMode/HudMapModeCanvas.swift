@@ -279,7 +279,10 @@ struct HudMapModeCanvas: View {
                 HudMapModeSourceCrop(
                     image: sourceMapImage,
                     appearance: settings.mapAppearance,
-                    hasLiveRoute: snapshot.hasLiveRoute,
+                    customBrightness: settings.customMapBrightness,
+                    customSaturation: settings.customMapSaturation,
+                    customContrast: settings.customMapContrast,
+                    customDimming: settings.customMapDimming,
                     zoom: settings.sourceMapZoom,
                     offsetX: settings.sourceMapOffsetX,
                     offsetY: settings.sourceMapOffsetY
@@ -292,6 +295,10 @@ struct HudMapModeCanvas: View {
                     appearance: settings.mapAppearance,
                     routeBlue: routeBlue
                 )
+                .saturation(settings.mapAppearance == .custom ? settings.customMapSaturation : 1.0)
+                .brightness(settings.mapAppearance == .custom ? settings.customMapBrightness : 0.0)
+                .contrast(settings.mapAppearance == .custom ? settings.customMapContrast : 1.0)
+                .overlay(Color.black.opacity(settings.mapAppearance == .custom ? settings.customMapDimming : 0.0))
             } else {
                 // Physical HUD + main phone preview must remain black without
                 // a fresh CarPlay source frame; never fabricate live-map content.
@@ -842,7 +849,10 @@ private struct MergeManeuverGlyph: View {
 private struct HudMapModeSourceCrop: View {
     let image: UIImage
     let appearance: HudMapAppearance
-    let hasLiveRoute: Bool
+    let customBrightness: Double
+    let customSaturation: Double
+    let customContrast: Double
+    let customDimming: Double
     let zoom: Double
     let offsetX: Double
     let offsetY: Double
@@ -880,19 +890,12 @@ private struct HudMapModeSourceCrop: View {
                 .saturation(0.90)
                 .brightness(0.08)
                 .contrast(1.05)
-        case .routeSpotlight:
-            if hasLiveRoute, let routeImage = HudRouteSpotlightProcessor.render(image) {
-                Image(uiImage: routeImage)
-                    .resizable()
-                    .scaledToFill()
-            } else {
-                // Route extraction is best-effort on a compressed *raster*.
-                // An ambiguous/unrecognizable route must not become invented geometry.
-                base
-                    .saturation(0.82)
-                    .brightness(-0.30)
-                    .contrast(1.18)
-            }
+        case .custom:
+            base
+                .saturation(customSaturation)
+                .brightness(customBrightness)
+                .contrast(customContrast)
+                .overlay(Color.black.opacity(customDimming))
         }
     }
 }

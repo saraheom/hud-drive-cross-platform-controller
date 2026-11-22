@@ -120,6 +120,17 @@ final class U2WMainVideoClient {
     private var preflightStableSince: Date?
     private var preflightPassLogged = false
     private var decoderRecoveryPending = false
+
+    // v24.37 independent receiver supervisor: the main-actor timer can replace
+    // an unresponsive MainVideo worker without issuing recovery onto its blocked
+    // H.264/VideoToolbox serial queue. Never reset the physical HUD/JPEG stream.
+    private var workerProbeID = 0
+    private var pendingWorkerProbe: (id: Int, generation: Int, sentAt: Date)?
+    private var lastWorkerProbeAt = Date.distantPast
+    private var workerSupervisorRecoveries = 0
+    private var workerSupervisorLifetimeRecoveries = 0
+    private var workerSupervisorWindowStartedAt = Date.distantPast
+    private var lastWorkerSupervisorRecoveryAt = Date.distantPast
     private var captureNextContinuityFrame = false
     private var lastContinuityCaptureAt: Date?
     private var backgroundedAt: Date?
@@ -204,6 +215,12 @@ final class U2WMainVideoClient {
         preflightStableSince = nil
         preflightPassLogged = false
         decoderRecoveryPending = false
+        workerSupervisorRecoveries = 0
+        workerSupervisorLifetimeRecoveries = 0
+        workerSupervisorWindowStartedAt = .distantPast
+        lastWorkerSupervisorRecoveryAt = .distantPast
+        pendingWorkerProbe = nil
+        lastWorkerProbeAt = .distantPast
         backgroundedAt = nil
         backgroundTaskExpired = false
         endBackgroundContinuityTask(reason: "new MainVideo start")
@@ -555,8 +572,10 @@ final class U2WMainVideoClient {
     }
 
     private func startWorker(reason: String, startupBootstrap: Bool = false) {
-        worker?.stop()
+        worker?.retireWhenQueueAvailable()
         workerGeneration &+= 1
+        pendingWorkerProbe = nil
+        lastWorkerProbeAt = .distantPast
         let generation = workerGeneration
         connectedAt = nil
         lastReceivedBytesAt = nil
@@ -573,6 +592,15 @@ final class U2WMainVideoClient {
         }
         worker.onRawBytes = { [weak self] data in
             self?.diagnosticRecorder.ingestRawH264(data)
+        }
+        worker.onQueueHeartbeat = { [weak self] probeID in
+            Task { @MainActor [weak self] in
+                guard let self, self.running, self.workerGeneration == generation else { return }
+                if let pending = self.pendingWorkerProbe,
+                   pending.id == probeID, pending.generation == generation {
+                    self.pendingWorkerProbe = nil
+                }
+            }
         }
         worker.onPhase = { [weak self] phase in
             Task { @MainActor [weak self] in
@@ -656,6 +684,7 @@ final class U2WMainVideoClient {
                 // prevent recovery fan-out. If retained history has no usable IDR, the
                 // normal WAITING_FRESH_IDR behavior remains as a safe fallback.
                 if reason.contains("kVTInvalidSessionErr (-12903)") ||
+                    reason.contains("kVTVideoDecoderMalfunctionErr (-12911)") ||
                     reason.contains("codecBadDataErr (-8969)") {
                     self.backgroundProbeEvent = "Lock recovery bootstrap"
                     self.logger.log("U2W VIDEO BACKGROUND", "decoder failure detected scene=\(self.backgroundProbeScene); attempting same-TCP retained-history bootstrap")
@@ -845,6 +874,27 @@ final class U2WMainVideoClient {
                     if !self.adapterRelayVersion.contains("v8.31") { _ = await self.refreshAdapterRelayStatus(reason: "\(seconds)s MainVideo heartbeat") }
                 }
 
+                // A ping is dispatched to the decoder's serial queue. Unlike
+                // MainVideo byte/frame counters it proves that *queued work* can
+                // still execute; a blocked VideoToolbox wait prevents the reply.
+                if let pending = self.pendingWorkerProbe,
+                   pending.generation == self.workerGeneration,
+                   now.timeIntervalSince(pending.sentAt) > 10,
+                   self.frameCount > 0,
+                   self.lastDecodedFrameAt.map({ now.timeIntervalSince($0) > 8 }) == true {
+                    self.replaceUnresponsiveVideoWorker(reason: "no serial-queue heartbeat for 10s; decoder output stalled")
+                    continue
+                }
+                if self.pendingWorkerProbe == nil,
+                   now.timeIntervalSince(self.lastWorkerProbeAt) >= 4,
+                   let worker = self.worker {
+                    self.workerProbeID &+= 1
+                    let probeID = self.workerProbeID
+                    self.pendingWorkerProbe = (id: probeID, generation: self.workerGeneration, sentAt: now)
+                    self.lastWorkerProbeAt = now
+                    worker.requestQueueHeartbeat(probeID)
+                }
+
                 guard self.worker != nil else {
                     if self.transportPhase != "FAILED_SAFE", (self.bootstrapTask == nil || self.bootstrapTask?.isCancelled == true) {
                         self.beginRelayBootstrapLoop(reason: "watchdog worker missing")
@@ -853,6 +903,15 @@ final class U2WMainVideoClient {
                 }
 
                 guard self.connected, let connectedAt = self.connectedAt else {
+                    // On v8.31 a FAILED_SAFE/EOF state is terminal for the old
+                    // worker. A new TCP client is required; adapter status polling
+                    // cannot revive a socket that has already gone away.
+                    if self.transportPhase == "FAILED_SAFE",
+                       self.frameCount > 0,
+                       self.lastDecodedFrameAt.map({ now.timeIntervalSince($0) > 8 }) == true {
+                        self.replaceUnresponsiveVideoWorker(reason: "terminal raw TCP state; live video absent")
+                        continue
+                    }
                     if self.adapterRelayVersion.contains("v8.31") {
                         // v90.35.3.24.15: TCP_PREPARING / TCP_WAITING /
                         // WAITING_HANDSHAKE are legitimate asynchronous startup
@@ -955,13 +1014,10 @@ final class U2WMainVideoClient {
 
                 guard self.receivedBytes > 8, !bytesAreFresh, byteAge >= self.sourceStaleInterval else { continue }
                 if self.adapterRelayVersion.contains("v8.31") {
-                    self.connected = false
-                    self.connectedAt = nil
-                    self.transportPhase = "FAILED_SAFE"
-                    self.status = "Live map source stalled — Navigation remains active"
-                    self.logger.log("U2W VIDEO WATCH", "v8.31 raw source silent byteAge=\(String(format: "%.1f", byteAge))s; FAIL CLOSED, no relay ensure/reconnect")
+                    self.logger.log("U2W VIDEO WATCH", "v8.31 raw source silent byteAge=\(String(format: "%.1f", byteAge))s; requesting bounded supervisor TCP replacement")
                     self.diagnosticRecorder.record("watchdog", "raw_source_stall", fields: ["byte_age": byteAge, "received_bytes": self.receivedBytes])
                     self.diagnosticRecorder.triggerEvidenceWindow("raw_source_stall", detail: String(format: "raw TCP source silent %.1fs", byteAge))
+                    self.replaceUnresponsiveVideoWorker(reason: "raw v8.31 TCP received no bytes for >=15s")
                     continue
                 }
                 let mayReconnect = self.lastSourceReconnectAt.map { now.timeIntervalSince($0) >= self.sourceReconnectCooldown } ?? true
@@ -1025,6 +1081,10 @@ final class U2WMainVideoClient {
     func applicationDidBecomeActive() {
         guard running else { return }
         backgroundProbeScene = "Active"
+        // Old unanswered pings may simply reflect normal iOS suspension.
+        // Re-probe on foreground before judging queue responsiveness.
+        pendingWorkerProbe = nil
+        lastWorkerProbeAt = .distantPast
         let now = Date()
         let backgroundDuration = backgroundedAt.map { now.timeIntervalSince($0) }
         backgroundedAt = nil
@@ -1072,6 +1132,43 @@ final class U2WMainVideoClient {
         }
     }
 
+    /// Never synchronously wait for the stalled worker's serial queue.
+    /// Retire the old generation and start a new TCP/decoder client while the
+    /// independent HUD JPEG relay, navigation and OBD remain untouched.
+    private func replaceUnresponsiveVideoWorker(reason: String) {
+        guard running, worker != nil else { return }
+        let now = Date()
+        if now.timeIntervalSince(workerSupervisorWindowStartedAt) >= 600 {
+            workerSupervisorWindowStartedAt = now
+            workerSupervisorRecoveries = 0
+        }
+        // An unresponsive old queue can retain its VideoToolbox resources. A
+        // lifetime cap prevents accumulated orphan generations / memory pressure.
+        guard workerSupervisorRecoveries < 3, workerSupervisorLifetimeRecoveries < 4,
+              now.timeIntervalSince(lastWorkerSupervisorRecoveryAt) >= 30 else { return }
+        // A background task is a finite iOS allowance, not indefinite runtime.
+        // Defer replacement if iOS has almost exhausted that allowance; the
+        // foreground watchdog will resume the recovery when execution returns.
+        if UIApplication.shared.applicationState == .background,
+           UIApplication.shared.backgroundTimeRemaining < 8 { return }
+        workerSupervisorRecoveries += 1
+        workerSupervisorLifetimeRecoveries += 1
+        lastWorkerSupervisorRecoveryAt = now
+        logger.log("U2W VIDEO SUPERVISOR", "REPLACING_WORKER generation=\(workerGeneration) attempt=\(workerSupervisorRecoveries)/3 reason=\(reason)")
+        diagnosticRecorder.record("worker_supervisor", "replace_worker", fields: ["reason": reason, "generation": workerGeneration, "attempt": workerSupervisorRecoveries])
+        let oldWorker = worker
+        worker = nil
+        pendingWorkerProbe = nil
+        connected = false
+        connectedAt = nil
+        transportPhase = "RECONNECT_DELAY"
+        latestFrame = nil
+        // Queue-affine cleanup executes only if/when a blocked VideoToolbox
+        // operation returns. Crucially, it cannot block the new generation.
+        oldWorker?.retireWhenQueueAvailable()
+        startWorker(reason: "supervisor / \(reason)", startupBootstrap: true)
+    }
+
     private func restartWorkerWithReadOnlyBootstrap(reason: String) {
         guard running else { return }
         let now = Date()
@@ -1102,7 +1199,7 @@ final class U2WMainVideoClient {
             return
         }
         // Actual transport loss still requires the existing bounded TCP restart.
-        worker?.stop()
+        worker?.retireWhenQueueAvailable()
         worker = nil
         connected = false
         connectedAt = nil
@@ -1211,7 +1308,7 @@ final class U2WMainVideoClient {
         bootstrapTask?.cancel(); bootstrapTask = nil
         lifecycleRecoveryTask?.cancel(); lifecycleRecoveryTask = nil
         keyframeRequestTask?.cancel(); keyframeRequestTask = nil
-        worker?.stop(); worker = nil
+        worker?.retireWhenQueueAvailable(); worker = nil
         workerGeneration &+= 1
         connected = false
         transportPhase = "IDLE"
@@ -1354,6 +1451,7 @@ final class U2WMainVideoTCPWorker {
     var onSanitizerStats: ((H264MainVideoSanitizerStats) -> Void)?
     var onDecoderState: ((String) -> Void)?
     var onDecoderRecovery: ((String) -> Void)?
+    var onQueueHeartbeat: ((Int) -> Void)?
     var onKeyframeRequestNeeded: ((String) -> Void)?
 
     private let sanitizer = H264MainVideoSanitizer()
@@ -1361,6 +1459,16 @@ final class U2WMainVideoTCPWorker {
     private let decoder = H264VideoToolboxDecoder()
     private let queue = DispatchQueue(label: "HUD.U2WMainVideo.TCP15332", qos: .userInitiated)
     private var connection: NWConnection?
+    // Read-only socket handle for an independent supervisor to cancel without
+    // waiting for a blocked VideoToolbox/Network receive callback.
+    private let supervisorConnectionLock = NSLock()
+    private var supervisorCancellableConnection: NWConnection?
+
+    private func setSupervisorConnection(_ connection: NWConnection?) {
+        supervisorConnectionLock.lock()
+        supervisorCancellableConnection = connection
+        supervisorConnectionLock.unlock()
+    }
     private var running = false
     private var reconnectWorkItem: DispatchWorkItem?
     private var waitingDeadlineWorkItem: DispatchWorkItem?
@@ -1455,6 +1563,7 @@ final class U2WMainVideoTCPWorker {
         waitingDeadlineWorkItem?.cancel(); waitingDeadlineWorkItem = nil
         connection?.stateUpdateHandler = nil
         connection?.cancel(); connection = nil
+        setSupervisorConnection(nil)
         recentAnchorRecoveryUsed = false
         waitingForFreshLiveIDRAfterRejectedAnchor = false
         relayHeartbeatCount = 0
@@ -1470,6 +1579,26 @@ final class U2WMainVideoTCPWorker {
         inPlaceBootstrapRequested = false
         decoder.reset()
         onPhase?("IDLE")
+    }
+
+    /// A queue acknowledgement is independent of network and VideoToolbox
+    /// status; if a synchronous decoder operation hangs, this cannot reply.
+    func requestQueueHeartbeat(_ probeID: Int) {
+        queue.async { [weak self] in
+            guard let self, self.running else { return }
+            self.onQueueHeartbeat?(probeID)
+        }
+    }
+
+    func retireWhenQueueAvailable() {
+        supervisorConnectionLock.lock()
+        let socket = supervisorCancellableConnection
+        supervisorConnectionLock.unlock()
+        // NWConnection.cancel() is nonblocking; closing the old socket allows
+        // U2W to accept the replacement iPhone client even if the decoder's
+        // serial queue cannot yet process the queued stop command.
+        socket?.cancel()
+        queue.async { self.stop() }
     }
 
     func setHardwareDecoderPreference(_ enabled: Bool) {
@@ -1575,7 +1704,8 @@ final class U2WMainVideoTCPWorker {
 
     private func performBoundedDecoderRecovery(reason: String, origin: String) {
         let sourceEpochCorruption = reason.contains("codecBadDataErr (-8969)")
-        let invalidVideoToolboxSession = reason.contains("kVTInvalidSessionErr (-12903)")
+        let invalidVideoToolboxSession = reason.contains("kVTInvalidSessionErr (-12903)") ||
+            reason.contains("kVTVideoDecoderMalfunctionErr (-12911)")
         if invalidVideoToolboxSession, liveIDROnlyRecovery {
             if lifecyclePaused {
                 decoder.suspendForLifecycle(reason: reason)
@@ -1685,6 +1815,7 @@ final class U2WMainVideoTCPWorker {
         let generation = connectionGeneration
         let connection = NWConnection(host: host, port: port, using: .tcp)
         self.connection = connection
+        setSupervisorConnection(connection)
         onPhase?("TCP_PREPARING")
         onStatus?("Opening U2W MainVideo TCP/15332…", false)
         onDiagnostic?("TCP state generation=\(generation) OPEN endpoint=192.168.50.2:15332")
@@ -2090,6 +2221,7 @@ final class U2WMainVideoTCPWorker {
         connection?.stateUpdateHandler = nil
         connection?.cancel()
         connection = nil
+        setSupervisorConnection(nil)
         decoder.discardPendingAccessUnit()
         emitSanitizerStats(force: true)
     }
@@ -2195,6 +2327,9 @@ private final class H264VideoToolboxDecoder {
     // VideoToolbox reports kVTInvalidSessionErr as -12903. Keep a local OSStatus
     // literal so the recovery path is independent of SDK symbol-import spelling.
     private static let invalidSessionStatus: OSStatus = -12903
+    // November 21 phone-lock drive: VideoToolbox produced one -12911 callback
+    // and the video queue stopped progressing. Treat malfunction as fatal now.
+    private static let decoderMalfunctionStatus: OSStatus = -12911
     // VideoToolbox/CodecServices codecBadDataErr observed in the 2026-09-23 field run.
     private static let codecBadDataStatus: OSStatus = -8969
 
@@ -2733,11 +2868,14 @@ private final class H264VideoToolboxDecoder {
                 return
             }
 
-            if decodeStatus == Self.invalidSessionStatus {
+            if decodeStatus == Self.invalidSessionStatus || decodeStatus == Self.decoderMalfunctionStatus {
                 onDiagnostic?(
-                    "FATAL VideoToolbox invalid session status=\(decodeStatus) au=\(submittedAccessUnits); immediate decoder reset requested; worker applies bounded transport recovery"
+                    "FATAL VideoToolbox session malfunction status=\(decodeStatus) au=\(submittedAccessUnits); requesting bounded decoder recovery"
                 )
-                requestHardRecovery(reason: "kVTInvalidSessionErr (-12903) from VTDecompressionSessionDecodeFrame")
+                let reason = decodeStatus == Self.decoderMalfunctionStatus
+                    ? "kVTVideoDecoderMalfunctionErr (-12911) from decode submission"
+                    : "kVTInvalidSessionErr (-12903) from decode submission"
+                requestHardRecovery(reason: reason)
                 return
             }
 
@@ -2782,8 +2920,11 @@ private final class H264VideoToolboxDecoder {
                     armCodecBadDataGrace(origin: "output-callback count=\(outputCallbackErrors)")
                     _ = escalateCodecBadDataGraceIfNeeded(origin: "output-callback")
                 }
-            } else if status == Self.invalidSessionStatus {
-                requestHardRecovery(reason: "kVTInvalidSessionErr (-12903) from VideoToolbox output callback")
+            } else if status == Self.invalidSessionStatus || status == Self.decoderMalfunctionStatus {
+                let reason = status == Self.decoderMalfunctionStatus
+                    ? "kVTVideoDecoderMalfunctionErr (-12911) from VideoToolbox output callback"
+                    : "kVTInvalidSessionErr (-12903) from VideoToolbox output callback"
+                requestHardRecovery(reason: reason)
             } else if outputCallbackErrors >= 3 {
                 armRebuildAtNextIDR(reason: "\(outputCallbackErrors) nonfatal VideoToolbox output callback failures status=\(status)")
             }
@@ -2883,12 +3024,11 @@ private final class H264VideoToolboxDecoder {
     }
 
     func finishDelayedFramesForStallProbe() {
-        guard let decompressionSession else { return }
-        let finishStatus = VTDecompressionSessionFinishDelayedFrames(decompressionSession)
-        let waitStatus = VTDecompressionSessionWaitForAsynchronousFrames(decompressionSession)
-        onDiagnostic?(
-            "Decoder stall soft-flush finishStatus=\(finishStatus) waitStatus=\(waitStatus)"
-        )
+        // v24.37: VTDecompressionSessionWaitForAsynchronousFrames can block the
+        // *same serial queue* that handles raw TCP reads and recovery commands.
+        // This decoder already uses synchronous single-access-unit submission;
+        // the watchdog should observe progress, not synchronously drain here.
+        onDiagnostic?("Decoder stall nonblocking probe; avoiding VideoToolbox synchronous wait on TCP queue")
     }
 
     private func publish(_ pixelBuffer: CVImageBuffer) {

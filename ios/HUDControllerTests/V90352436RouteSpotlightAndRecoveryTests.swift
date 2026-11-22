@@ -1,52 +1,46 @@
 import XCTest
-import UIKit
 @testable import HUDController
 
 final class V90352436RouteSpotlightAndRecoveryTests: XCTestCase {
-    func testRouteSpotlightExtractsStrongYellowPathWithoutPreservingGrayMap() throws {
-        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 320, height: 192))
-        let source = renderer.image { context in
-            UIColor(white: 0.55, alpha: 1).setFill()
-            context.cgContext.fill(CGRect(x: 0, y: 0, width: 320, height: 192))
-            UIColor(red: 1.0, green: 0.8, blue: 0.12, alpha: 1).setFill()
-            context.cgContext.fill(CGRect(x: 155, y: 37, width: 5, height: 125))
-        }
-        let result = try XCTUnwrap(HudRouteSpotlightProcessor.render(source))
-        XCTAssertEqual(result.size.width, 320)
-        XCTAssertEqual(result.size.height, 192)
+    private func source(_ path: String) throws -> String {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        return try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
     }
 
-    func testRouteSpotlightCanExtractDistinctBlueDaytimeRoute() throws {
-        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 320, height: 192))
-        let source = renderer.image { context in
-            UIColor(white: 0.89, alpha: 1).setFill()
-            context.cgContext.fill(CGRect(x: 0, y: 0, width: 320, height: 192))
-            UIColor(red: 0.12, green: 0.46, blue: 0.97, alpha: 1).setFill()
-            context.cgContext.fill(CGRect(x: 130, y: 35, width: 6, height: 126))
-        }
-        XCTAssertNotNil(HudRouteSpotlightProcessor.render(source))
+    func testCustomAppearanceReplacesRetiredRouteSpotlight() throws {
+        let settings = try source("HUDController/Models/HudMapModeSettings.swift")
+        let canvas = try source("HUDController/MapMode/HudMapModeCanvas.swift")
+        let ui = try source("HUDController/UI/NavigationHUDPreviewCard.swift")
+        XCTAssertTrue(HudMapAppearance.allCases.contains(.custom))
+        XCTAssertFalse(HudMapAppearance.allCases.contains { $0.rawValue == "routeSpotlight" })
+        XCTAssertTrue(settings.contains("resetCustomMapFilter()"))
+        XCTAssertTrue(canvas.contains(".saturation(customSaturation)"))
+        XCTAssertTrue(canvas.contains(".brightness(customBrightness)"))
+        XCTAssertTrue(canvas.contains(".contrast(customContrast)"))
+        XCTAssertTrue(canvas.contains(".overlay(Color.black.opacity(customDimming))"))
+        XCTAssertTrue(ui.contains("Custom live-map color filter"))
+        XCTAssertTrue(ui.contains("Reset to Dark HUD values"))
     }
 
-    func testRouteSpotlightDoesNotInventARouteWhenOnlyNeutralRoadsArePresent() {
-        let source = UIGraphicsImageRenderer(size: CGSize(width: 320, height: 192)).image { context in
-            UIColor(white: 0.6, alpha: 1).setFill()
-            context.cgContext.fill(CGRect(x: 0, y: 0, width: 320, height: 192))
-        }
-        XCTAssertNil(HudRouteSpotlightProcessor.render(source))
+    func testBackwardsCompatibleCustomPresetValues() throws {
+        let settings = try source("HUDController/Models/HudMapModeSettings.swift")
+        XCTAssertTrue(settings.contains("var customMapBrightness: Double?"))
+        XCTAssertTrue(settings.contains("var customMapSaturation: Double?"))
+        XCTAssertTrue(settings.contains("var customMapContrast: Double?"))
+        XCTAssertTrue(settings.contains("var customMapDimming: Double?"))
+        XCTAssertTrue(settings.contains("raw == \"routeSpotlight\" ? .custom"))
     }
 
-    func testMapAppearanceIncludesExperimentalRouteSpotlight() {
-        XCTAssertTrue(HudMapAppearance.allCases.contains(.routeSpotlight))
-        XCTAssertEqual(HudMapAppearance(rawValue: "darkHUD"), .darkHUD)
-    }
-
-    func testInPlaceRecoveryAndDiagnosticMarkersRemainInSource() throws {
-        let path = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .appendingPathComponent("../HUDController/MapMode/U2WMainVideoClient.swift").standardized
-        let source = try String(contentsOf: path, encoding: .utf8)
-        XCTAssertTrue(source.contains("beginInPlaceReadOnlyBootstrap"))
-        XCTAssertTrue(source.contains("BYTE_OVERLAP_PROVEN"))
-        XCTAssertTrue(source.contains("IN_PLACE_BOOTSTRAP"))
-        XCTAssertTrue(source.contains("decoded_continuity_probe"))
+    func testMalfunctionAndIndependentWorkerRecoveryArePresent() throws {
+        let video = try source("HUDController/MapMode/U2WMainVideoClient.swift")
+        XCTAssertTrue(video.contains("decoderMalfunctionStatus: OSStatus = -12911"))
+        XCTAssertTrue(video.contains("replaceUnresponsiveVideoWorker(reason:"))
+        XCTAssertTrue(video.contains("worker.requestQueueHeartbeat(probeID)"))
+        XCTAssertTrue(video.contains("retireWhenQueueAvailable()"))
+        XCTAssertTrue(video.contains("supervisorCancellableConnection"))
+        XCTAssertTrue(video.contains("avoiding VideoToolbox synchronous wait on TCP queue"))
+        XCTAssertTrue(video.contains("beginInPlaceReadOnlyBootstrap"))
+        XCTAssertTrue(video.contains("BYTE_OVERLAP_PROVEN"))
+        XCTAssertTrue(video.contains("decoded_continuity_probe"))
     }
 }

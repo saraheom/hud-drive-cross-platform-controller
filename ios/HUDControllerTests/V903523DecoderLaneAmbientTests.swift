@@ -11,7 +11,7 @@ final class V903523DecoderLaneAmbientTests: XCTestCase {
     func testMainVideoFatalSessionAndSilentOutputRecoveryAreGuarded() throws {
         let src = try source("HUDController/MapMode/U2WMainVideoClient.swift")
         XCTAssertTrue(src.contains("private static let invalidSessionStatus: OSStatus = -12903"))
-        XCTAssertTrue(src.contains("FATAL VideoToolbox invalid session"))
+        XCTAssertTrue(src.contains("decoderMalfunctionStatus"))
         XCTAssertTrue(src.contains("relay-aware live-IDR wait"))
         XCTAssertTrue(src.contains("TCP PRESERVED, quarantining replay and waiting for next live IDR"))
         XCTAssertTrue(src.contains("VideoToolbox output callback failure"))

@@ -5,7 +5,7 @@ enum HudMapAppearance: String, CaseIterable, Identifiable {
     case followSource
     case darkHUD
     case lightHUD
-    case routeSpotlight
+    case custom
 
     var id: String { rawValue }
 
@@ -14,7 +14,7 @@ enum HudMapAppearance: String, CaseIterable, Identifiable {
         case .followSource: return "Follow source"
         case .darkHUD: return "Dark HUD"
         case .lightHUD: return "Light HUD"
-        case .routeSpotlight: return "Route Spotlight (experimental)"
+        case .custom: return "Custom"
         }
     }
 }
@@ -195,6 +195,11 @@ private struct HudMapModePresetSnapshot: Codable {
     var musicOffsetY: Double?
     var nativeOBDSpeedOverlayExperiment: Bool
     var mapAppearanceRaw: String
+    // Optional for backwards-compatible decoding of older visual presets.
+    var customMapBrightness: Double?
+    var customMapSaturation: Double?
+    var customMapContrast: Double?
+    var customMapDimming: Double?
 
     // Designer-only deltas are layered over the legacy calibration above. This
     // makes the migration lossless: every new delta starts at zero in Preset 1.
@@ -288,6 +293,10 @@ private struct HudMapModePresetSnapshot: Codable {
         musicOffsetY = settings.designerMusicOffsetY
         nativeOBDSpeedOverlayExperiment = settings.nativeOBDSpeedOverlayExperiment
         mapAppearanceRaw = settings.mapAppearance.rawValue
+        customMapBrightness = settings.customMapBrightness
+        customMapSaturation = settings.customMapSaturation
+        customMapContrast = settings.customMapContrast
+        customMapDimming = settings.customMapDimming
         speedScale = settings.speedScale
         timeLeftScale = settings.timeLeftScale
         designerSpeedOffsetX = settings.designerSpeedOffsetX
@@ -463,6 +472,21 @@ final class HudMapModeSettings {
         }
     }
 
+    // Map-only color controls. Default values reproduce the current Dark HUD
+    // filter exactly; other overlays/OBD/music remain unfiltered. Persist with
+    // both UserDefaults and the selected layout preset.
+    var customMapBrightness: Double { didSet { persist(customMapBrightness, key: "HUD.MapMode.Custom.brightness") } }
+    var customMapSaturation: Double { didSet { persist(customMapSaturation, key: "HUD.MapMode.Custom.saturation") } }
+    var customMapContrast: Double { didSet { persist(customMapContrast, key: "HUD.MapMode.Custom.contrast") } }
+    var customMapDimming: Double { didSet { persist(customMapDimming, key: "HUD.MapMode.Custom.dimming") } }
+
+    func resetCustomMapFilter() {
+        customMapBrightness = -0.30
+        customMapSaturation = 0.82
+        customMapContrast = 1.18
+        customMapDimming = 0.0
+    }
+
     // v90.35.3.24.32 approaching-turn distance color warning. Enable + threshold
     // remain global behavior settings. Legacy blink fields below are retained only
     // for preference/source compatibility and are no longer exposed or rendered.
@@ -614,7 +638,12 @@ final class HudMapModeSettings {
         hudFrameRate = Self.normalizedHUDFrameRate(integer("HUD.MapMode.hudFrameRate", default: 5))
 
         let raw = store.string(forKey: "HUD.MapMode.mapAppearance") ?? HudMapAppearance.followSource.rawValue
-        mapAppearance = HudMapAppearance(rawValue: raw) ?? .followSource
+        // Migrate the retired Route Spotlight option to safe adjustable Dark HUD.
+        mapAppearance = raw == "routeSpotlight" ? .custom : (HudMapAppearance(rawValue: raw) ?? .followSource)
+        customMapBrightness = min(0.25, max(-0.70, double("HUD.MapMode.Custom.brightness", default: -0.30)))
+        customMapSaturation = min(1.60, max(0.0, double("HUD.MapMode.Custom.saturation", default: 0.82)))
+        customMapContrast = min(1.80, max(0.70, double("HUD.MapMode.Custom.contrast", default: 1.18)))
+        customMapDimming = min(0.50, max(0.0, double("HUD.MapMode.Custom.dimming", default: 0.0)))
 
         maneuverWarningEnabled = bool("HUD.MapMode.maneuverWarning.enabled", default: true)
         let warningTargetRaw = store.string(forKey: "HUD.MapMode.maneuverWarning.target") ?? HudManeuverWarningTarget.distance.rawValue
@@ -860,7 +889,12 @@ final class HudMapModeSettings {
         if let value = preset.musicOffsetX { designerMusicOffsetX = value }
         if let value = preset.musicOffsetY { designerMusicOffsetY = value }
         nativeOBDSpeedOverlayExperiment = preset.nativeOBDSpeedOverlayExperiment
-        mapAppearance = HudMapAppearance(rawValue: preset.mapAppearanceRaw) ?? .followSource
+        mapAppearance = preset.mapAppearanceRaw == "routeSpotlight" ? .custom
+            : (HudMapAppearance(rawValue: preset.mapAppearanceRaw) ?? .followSource)
+        if let value = preset.customMapBrightness { customMapBrightness = min(0.25, max(-0.70, value)) }
+        if let value = preset.customMapSaturation { customMapSaturation = min(1.60, max(0.0, value)) }
+        if let value = preset.customMapContrast { customMapContrast = min(1.80, max(0.70, value)) }
+        if let value = preset.customMapDimming { customMapDimming = min(0.50, max(0.0, value)) }
         speedScale = preset.speedScale
         timeLeftScale = preset.timeLeftScale
         designerSpeedOffsetX = preset.designerSpeedOffsetX
