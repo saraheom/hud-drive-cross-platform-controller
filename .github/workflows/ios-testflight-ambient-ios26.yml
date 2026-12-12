@@ -1,11 +1,11 @@
-name: Build and Upload iOS 26 Ambient TestFlight
+name: Build and Upload iOS 27 SDK Ambient TestFlight
 
 on:
   workflow_dispatch:
 
 jobs:
   testflight:
-    runs-on: macos-26
+    runs-on: xcode-27
     env:
       HUD_BUNDLE_ID: ${{ secrets.IOS_BUNDLE_ID }}
       DEVELOPMENT_TEAM: ${{ secrets.APPLE_TEAM_ID }}
@@ -13,24 +13,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Select stable Xcode 26 toolchain
+      - name: Select stable Xcode 27 toolchain
         shell: bash
         run: |
           set -euo pipefail
-          SELECTED="$(find /Applications -maxdepth 1 -type d -name 'Xcode_26*.app' -print | sort -V | tail -1)"
-          if [[ -n "$SELECTED" ]]; then
-            echo "Selecting $SELECTED"
-            sudo xcode-select -s "$SELECTED/Contents/Developer"
+          # Prefer the last Apple-approved stable Xcode 27.2 release, not a 27.3 beta.
+          # If the runner rotates its toolchains, use its Xcode 27 default.
+          if [[ -d /Applications/Xcode_27.2.app ]]; then
+            sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
           else
-            echo "No explicit Xcode_26*.app bundle found; checking runner default."
+            echo "Xcode 27.2 app not present; checking the xcode-27 runner default."
           fi
           xcodebuild -version
           IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-version)"
           SIM_SDK="$(xcrun --sdk iphonesimulator --show-sdk-version)"
           echo "iPhoneOS SDK: $IOS_SDK"
           echo "Simulator SDK: $SIM_SDK"
-          test "${IOS_SDK%%.*}" -eq 26
-          test "${SIM_SDK%%.*}" -eq 26
+          test "${IOS_SDK%%.*}" -eq 27
+          test "${SIM_SDK%%.*}" -eq 27
 
       - name: Resolve monotonic TestFlight build number
         shell: bash
@@ -105,7 +105,7 @@ jobs:
           security find-identity -v -p codesigning | grep -q "Apple Distribution"
           echo "Apple Distribution identity is available."
 
-      - name: Verify iOS 26 ambient-test build environment
+      - name: Verify iOS 27 SDK for the ambient-compatible release
         run: |
           set -euo pipefail
           echo "Selected Xcode:"
@@ -113,8 +113,8 @@ jobs:
           SDK_VERSION="$(xcrun --sdk iphoneos --show-sdk-version)"
           echo "iPhoneOS SDK: $SDK_VERSION"
           case "$SDK_VERSION" in
-            26.*) ;;
-            *) echo "ERROR: This temporary ambient-light workflow must build with the iOS 26 SDK."; exit 1 ;;
+            27.*) ;;
+            *) echo "ERROR: This release must be compiled against the iOS 27 SDK."; exit 1 ;;
           esac
 
           echo "Generated app settings:"
@@ -167,6 +167,18 @@ jobs:
           SHORT_VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$ARCHIVE_PLIST")
           echo "Archived version: $SHORT_VERSION ($VERSION)"
           test "$VERSION" = "$IOS_BUILD_NUMBER"
+
+          # Confirm the *archived application*, not merely the runner, uses iOS 27.
+          ARCHIVE_SDK=$(/usr/libexec/PlistBuddy -c "Print :DTSDKName" "$ARCHIVE_PLIST")
+          echo "Archived SDK: $ARCHIVE_SDK"
+          case "$ARCHIVE_SDK" in
+            iphoneos27.*) ;;
+            *) echo "ERROR: Archive is not built with the iOS 27 SDK."; exit 1 ;;
+          esac
+
+          # Apple rejects iOS 27 SDK submissions without a launch screen (ITMS-90870).
+          /usr/libexec/PlistBuddy -c 'Print :UILaunchScreen' "$ARCHIVE_PLIST" >/dev/null
+          echo "Verified iOS 27-required UILaunchScreen in the archived app."
 
       - name: Export App Store IPA
         run: |
@@ -229,6 +241,6 @@ jobs:
       - name: Upload IPA artifact too
         uses: actions/upload-artifact@v4
         with:
-          name: HUDController-iOS26-Ambient-TestFlight-IPA
+          name: HUDController-iOS27SDK-Ambient-TestFlight-IPA
           path: ${{ runner.temp }}/export/*.ipa
           retention-days: 14

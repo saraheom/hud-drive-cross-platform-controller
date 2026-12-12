@@ -38,6 +38,12 @@ final class LiveMapDiagnosticRecorder: @unchecked Sendable {
     private var firstFailurePrebufferChunks: [Data] = []
     private var firstFailurePrebufferBytes = 0
     private var activeWindows: [UUID: ActiveWindow] = [:]
+    // Separate reserved windows for user-marked color failures. Ordinary stall,
+    // first-frame and recovery events cannot exhaust these slots.
+    private var colorWindows: [UUID: ActiveWindow] = [:]
+    private var colorWindowCount = 0
+    private var colorWindowsCompleted = 0
+    private let maximumColorWindows = 3
     private var evidenceWindowCount = 0
     private var droppedWindowCount = 0
     private var firstFailureWindow: ActiveWindow?
@@ -91,6 +97,7 @@ final class LiveMapDiagnosticRecorder: @unchecked Sendable {
     deinit {
         queue.sync {
             for (_, window) in activeWindows { try? window.handle.close() }
+            for (_, window) in colorWindows { try? window.handle.close() }
             try? firstFailureWindow?.handle.close()
             try? rollingHandle?.close()
             try? startupHandle?.close()
@@ -166,6 +173,30 @@ final class LiveMapDiagnosticRecorder: @unchecked Sendable {
                 }
             }
             for id in completed { self.activeWindows.removeValue(forKey: id) }
+
+            // Write the next 8 MiB following a user-marked color anomaly.
+            // A distinct reservation prevents routine startup/recovery events
+            // from consuming the only available corruption evidence.
+            var colorCompleted: [UUID] = []
+            for (id, var window) in Array(self.colorWindows) {
+                let amount = min(window.postBytesRemaining, data.count)
+                if amount > 0 {
+                    try? window.handle.write(contentsOf: data.prefix(amount))
+                    window.postBytesRemaining -= amount
+                }
+                if window.postBytesRemaining <= 0 {
+                    try? window.handle.synchronize()
+                    try? window.handle.close()
+                    colorCompleted.append(id)
+                    self.colorWindowsCompleted += 1
+                    self.writeTimeline(category: "color_evidence", message: "window_complete", fields: [
+                        "label": window.label, "file": window.url.lastPathComponent
+                    ])
+                } else {
+                    self.colorWindows[id] = window
+                }
+            }
+            for id in colorCompleted { self.colorWindows.removeValue(forKey: id) }
 
             if var first = self.firstFailureWindow {
                 let amount = min(first.postBytesRemaining, data.count)
@@ -292,6 +323,64 @@ final class LiveMapDiagnosticRecorder: @unchecked Sendable {
         }
     }
 
+    /// User-triggered, separate 8+8 MiB ring evidence window. No decoder or
+    /// CarPlay reset occurs here. Maximum three captures per app session.
+    func triggerColorEvidenceWindow(_ label: String, detail: String) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            guard self.colorWindowCount < self.maximumColorWindows else {
+                self.writeTimeline(category: "color_evidence", message: "color_window_limit_reached", fields: [
+                    "label": label, "limit": self.maximumColorWindows
+                ])
+                return
+            }
+            self.colorWindowCount += 1
+            let ordinal = String(format: "%02d", self.colorWindowCount)
+            let url = self.sessionDirectory.appendingPathComponent(
+                "COLOR_ISSUE_\(ordinal)_\(Self.safeFilename(label))_pre8MiB_post8MiB.h264"
+            )
+            self.fileManager.createFile(atPath: url.path, contents: nil)
+            guard let handle = try? FileHandle(forWritingTo: url) else {
+                self.writeTimeline(category: "color_evidence", message: "file_open_failed", fields: ["label": label])
+                return
+            }
+            self.writeTail(self.firstFailurePrebufferChunks, maxBytes: self.firstFailurePrebufferLimit, to: handle)
+            self.colorWindows[UUID()] = ActiveWindow(
+                label: label, url: url, handle: handle,
+                postBytesRemaining: self.firstFailurePostbufferLimit
+            )
+            self.writeTimeline(category: "color_evidence", message: "window_triggered", fields: [
+                "label": label, "detail": detail, "file": url.lastPathComponent,
+                "raw_offset": self.totalRawBytes,
+                "pre_bytes": min(self.firstFailurePrebufferBytes, self.firstFailurePrebufferLimit),
+                "post_target_bytes": self.firstFailurePostbufferLimit
+            ])
+        }
+    }
+
+    /// PNG retains exact decoded RGB samples; JPEG can conceal a chroma fault.
+    func capturePNG(_ image: UIImage, label: String) {
+        guard let data = image.pngData() else { return }
+        queue.async { [weak self] in
+            guard let self else { return }
+            let safe = Self.safeFilename(label)
+            let key = "png_" + safe
+            guard !self.capturedLabels.contains(key) else { return }
+            self.capturedLabels.insert(key)
+            let url = self.imagesDirectory.appendingPathComponent("\(safe).png")
+            do {
+                try data.write(to: url, options: .atomic)
+                self.writeTimeline(category: "image", message: "png_captured", fields: [
+                    "label": safe, "bytes": data.count
+                ])
+            } catch {
+                self.writeTimeline(category: "image", message: "png_write_failed", fields: [
+                    "label": safe, "error": error.localizedDescription
+                ])
+            }
+        }
+    }
+
     func captureImage(_ image: UIImage, label: String, quality: CGFloat = 0.82) {
         guard let data = image.jpegData(compressionQuality: quality) else { return }
         captureJPEG(data, label: label)
@@ -351,6 +440,7 @@ final class LiveMapDiagnosticRecorder: @unchecked Sendable {
             }
 
             for (_, window) in activeWindows { try? window.handle.synchronize() }
+            for (_, window) in colorWindows { try? window.handle.synchronize() }
             try? firstFailureWindow?.handle.synchronize()
             try? rollingHandle?.synchronize()
             try? startupHandle?.synchronize()
@@ -370,6 +460,10 @@ final class LiveMapDiagnosticRecorder: @unchecked Sendable {
             first_failure_complete=\(firstFailureCompleted ? "YES" : "NO")
             first_failure_active=\(firstFailureWindow == nil ? "NO" : "YES")
             normal_evidence_windows=\(evidenceWindowCount)
+            manual_color_windows=\(colorWindowCount)
+            manual_color_windows_completed=\(colorWindowsCompleted)
+            manual_color_windows_active=\(colorWindows.count)
+            manual_color_capture_limit=\(maximumColorWindows)
             normal_evidence_windows_dropped=\(droppedWindowCount)
             normal_evidence_windows_active=\(activeWindows.count)
             adapter_files_count=\(externalEvidence.count)
@@ -407,6 +501,9 @@ final class LiveMapDiagnosticRecorder: @unchecked Sendable {
             - rolling_raw/: newest bounded raw TCP segments retained on disk.
             - event_*.h264: bounded ~4 MiB pre-fault + ~4 MiB post-fault windows.
             - raw_tail_last_4MiB.h264: final rolling raw context at collection time.
+            - COLOR_ISSUE_*.h264: user-marked 8 MiB before + 8 MiB after; independent of normal windows.
+            - images/color_*_decoded.png: lossless, pre-filter app-decoded CarPlay image at fault marker.
+            - images/color_*_rendered.jpg: app-composited map + HUD overlay at fault marker.
             - images/: first decoded frame, recovered frames, final preview/HUD JPEG when available.
             - HUD_app_session.log: normal production log for cross-correlation.
             - iphone_state.txt: final state/counters at collection.

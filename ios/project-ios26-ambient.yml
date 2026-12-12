@@ -17,7 +17,8 @@ targets:
           - Media/HudTextRendererProbe.swift
           - Media/SpotifyMediaController.swift
           - Media/SpotifyTokenStore.swift
-          # The real full-display implementation requires the iOS 27 SDK.
+          # Stable ambient-compatible build, now compiled using the iOS 27 SDK.
+          # Native full-display capture is still a separate experiment and is excluded.
           - Navigation/ExternalNavigationCapture.swift
           # Replaced by AmbientTest/HudNavigationViewIOS26.swift.
           - UI/HudNavigationView.swift
@@ -47,6 +48,8 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         CODE_SIGN_STYLE: Automatic
         TARGETED_DEVICE_FAMILY: "1"
+        # Keep the established source compatibility flag; it selects the proven
+        # ambient/navigation code path, not an iOS 26 SDK or deployment target.
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) AMBIENT_IOS26_TEST"
     scheme:
       testTargets:
@@ -91,4 +94,6 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: ${HUD_BUNDLE_ID}.tests
+        # Keep the established source compatibility flag; it selects the proven
+        # ambient/navigation code path, not an iOS 26 SDK or deployment target.
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) AMBIENT_IOS26_TEST"

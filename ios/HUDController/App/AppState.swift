@@ -102,6 +102,8 @@ final class AppState {
     private(set) var liveMapDiagnosticStatus = "One-drive recorder armed"
     private(set) var liveMapDiagnosticBundleURL: URL?
     private(set) var liveMapDiagnosticCollecting = false
+    private(set) var liveMapColorMarkerStatus = "No color comparison captured yet"
+    private var liveMapColorMarkerCount = 0
     private var hudU2WMapModeAttemptGeneration: UInt64 = 0
 
     // v90.35.3.11 read-only/temporary topology experiment: while the proven
@@ -888,6 +890,58 @@ final class AppState {
     /// MainVideo evidence plus best-effort adapter snapshots. Large adapter
     /// downloads are deferred until collection; only the existing low-frequency
     /// passive source/topology observer may run during the diagnostic drive.
+    /// Tap while safely parked, without toggling CarPlay. Captures lossless
+    /// decoded source, a freshly rendered HUD image and the actual last-sent
+    /// JPEG. The fault marker also reserves an independent 8+8 MiB raw window.
+    func recordLiveMapColorCheckpoint(isFault: Bool) {
+        guard let decoded = mainVideo.latestFrame else {
+            liveMapColorMarkerStatus = "No decoded live-map frame available"
+            return
+        }
+        liveMapColorMarkerCount += 1
+        let type = isFault ? "issue" : "normal"
+        let timestamp = ISO8601DateFormatter().string(from: Date())
+            .replacingOccurrences(of: ":", with: "-")
+        let label = "\(type)_\(timestamp)_\(liveMapColorMarkerCount)"
+        let appearance = mapModeSettings.mapAppearance.rawValue
+        let filterSummary = "appearance=\(appearance) brightness=\(mapModeSettings.customMapBrightness) " +
+            "saturation=\(mapModeSettings.customMapSaturation) " +
+            "contrast=\(mapModeSettings.customMapContrast) dim=\(mapModeSettings.customMapDimming)"
+        liveMapDiagnostics.record("color_marker", isFault ? "COLOR_ISSUE_REPORTED" : "COLOR_NORMAL_REFERENCE", fields: [
+            "label": label, "time": timestamp, "filter": filterSummary,
+            "video_phase": mainVideo.transportPhase, "frames": mainVideo.frameCount,
+            "raw_bytes": mainVideo.receivedBytes, "decoder": mainVideo.decoderSummary,
+            "sanitizer": mainVideo.sanitizerSummary,
+            "map_mode_active": mapModeActive, "hud_relay_active": hudU2WLiveRelayActive,
+            "source_width": decoded.size.width, "source_height": decoded.size.height
+        ])
+        logger.log("MAP COLOR MARKER", "\(label) \(filterSummary) raw=\(mainVideo.receivedBytes) frame=\(mainVideo.frameCount)")
+        liveMapDiagnostics.capturePNG(decoded, label: "color_\(label)_decoded")
+        if let actual = hudU2WFrameRelay.lastSuccessfulJPEG {
+            liveMapDiagnostics.captureJPEG(actual, label: "color_\(label)_hud_last_sent")
+        }
+        let snapshot = makeMapModeSnapshot(
+            useFrozenRouteWhenUnavailable: false,
+            allowDesignFallback: false
+        )
+        if let rendered = HudMapModeFrameRenderer.jpeg(
+            snapshot: snapshot,
+            settings: mapModeSettings,
+            sourceMapImage: decoded,
+            suppressCustomSpeedForNativeOBDProbe: false,
+            warningHiddenTarget: nil
+        ) {
+            liveMapDiagnostics.captureJPEG(rendered, label: "color_\(label)_rendered")
+        }
+        mainVideo.requestColorReferenceCapture(label: label)
+        if isFault {
+            liveMapDiagnostics.triggerColorEvidenceWindow(label, detail: filterSummary)
+        }
+        liveMapColorMarkerStatus = isFault
+            ? "Color issue marked • keep Map Mode active briefly, then export while parked"
+            : "Normal reference saved • ready for your drive"
+    }
+
     func collectLiveMapDiagnosticBundle() {
         guard !liveMapDiagnosticCollecting else { return }
         liveMapDiagnosticCollecting = true
@@ -958,6 +1012,12 @@ final class AppState {
             map_mode_active=\(self.mapModeActive)
             app_preview_active=\(self.mainVideoPreviewActive)
             mainvideo_phase=\(self.mainVideo.transportPhase)
+            color_marker_status=\(self.liveMapColorMarkerStatus)
+            map_appearance=\(self.mapModeSettings.mapAppearance.rawValue)
+            color_custom_brightness=\(self.mapModeSettings.customMapBrightness)
+            color_custom_saturation=\(self.mapModeSettings.customMapSaturation)
+            color_custom_contrast=\(self.mapModeSettings.customMapContrast)
+            color_custom_dimming=\(self.mapModeSettings.customMapDimming)
             mainvideo_status=\(self.mainVideo.status)
             mainvideo_connected=\(self.mainVideo.connected)
             mainvideo_frames=\(self.mainVideo.frameCount)
@@ -2355,7 +2415,7 @@ final class AppState {
             let ended = Date()
             let manifest = [
                 "HUD OBD internal probe v4",
-                "appVersion=v90.35.3.24.49",
+                "appVersion=v90.35.3.24.50",
                 "started=\(started.ISO8601Format())",
                 "ended=\(ended.ISO8601Format())",
                 "durationSeconds=\(String(format: "%.1f", ended.timeIntervalSince(started)))",

@@ -132,7 +132,21 @@ final class U2WMainVideoClient {
     private var workerSupervisorWindowStartedAt = Date.distantPast
     private var lastWorkerSupervisorRecoveryAt = Date.distantPast
     private var captureNextContinuityFrame = false
+    private var pendingColorFrameCaptureLabel: String?
     private var lastContinuityCaptureAt: Date?
+
+    /// Diagnostic-only: request image metadata on the worker and a lossless
+    /// decoded frame on the main actor. Never changes the decoding state.
+    func requestColorReferenceCapture(label: String) {
+        diagnosticRecorder.record("color_probe", "requested", fields: [
+            "label": label, "worker_generation": workerGeneration,
+            "transport_phase": transportPhase, "frame_count": frameCount,
+            "raw_bytes": receivedBytes, "sanitizer": sanitizerSummary,
+            "decoder": decoderSummary
+        ])
+        pendingColorFrameCaptureLabel = label
+        worker?.requestColorTelemetry(label: label)
+    }
     private var backgroundedAt: Date?
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     private var backgroundTaskExpired = false
@@ -714,6 +728,14 @@ final class U2WMainVideoClient {
                 let now = Date()
                 let previousFrameAt = self.lastDecodedFrameAt
                 self.latestFrame = image
+                if let label = self.pendingColorFrameCaptureLabel {
+                    self.pendingColorFrameCaptureLabel = nil
+                    self.diagnosticRecorder.capturePNG(image, label: "color_\(label)_next_decoded")
+                    self.diagnosticRecorder.record("color_probe", "next_decoded_frame", fields: [
+                        "label": label, "worker_generation": generation,
+                        "frame": self.frameCount + 1
+                    ])
+                }
                 self.lastDecodedFrameAt = now
                 self.lastFrameAgeSeconds = 0
                 if self.captureNextContinuityFrame {
@@ -1457,6 +1479,13 @@ final class U2WMainVideoTCPWorker {
     private let sanitizer = H264MainVideoSanitizer()
     private let annexBParser = AnnexBH264Parser()
     private let decoder = H264VideoToolboxDecoder()
+
+    /// Only sets a one-shot diagnostic request on the worker queue.
+    func requestColorTelemetry(label: String) {
+        queue.async { [weak self] in
+            self?.decoder.requestColorTelemetry(label: label)
+        }
+    }
     private let queue = DispatchQueue(label: "HUD.U2WMainVideo.TCP15332", qos: .userInitiated)
     private var connection: NWConnection?
     // Read-only socket handle for an independent supervisor to cancel without
@@ -2368,6 +2397,71 @@ private final class H264VideoToolboxDecoder {
     private var recoveryRequestPending = false
     private var preferHardwareAccelerated = false
     private var decoderBackend = "none"
+    private var colorEpoch = 0
+    private var lastColorTelemetryUptime: TimeInterval = 0
+    private var nextColorTelemetryMarker: String?
+
+    func requestColorTelemetry(label: String) {
+        nextColorTelemetryMarker = label
+    }
+
+    private static func stableHash(_ data: Data) -> String {
+        var value: UInt64 = 0xcbf29ce484222325
+        for byte in data {
+            value ^= UInt64(byte)
+            value &*= 0x100000001b3
+        }
+        return String(format: "%016llx", value)
+    }
+
+    /// Bounded grid sampling only. This is *evidence*, not a color classifier:
+    /// legitimate traffic colors can be blue/magenta, so never reset the stream.
+    private func decodedColorTelemetry(_ pixelBuffer: CVImageBuffer, cgImage: CGImage) -> String {
+        let pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        func attachment(_ key: CFString) -> String {
+            guard let value = CVBufferGetAttachment(pixelBuffer, key, nil) else { return "none" }
+            return String(describing: value)
+        }
+        let metadata = "fmt=\(pixelFormat) size=\(width)x\(height)" +
+            " primaries=\(attachment(kCVImageBufferColorPrimariesKey))" +
+            " transfer=\(attachment(kCVImageBufferTransferFunctionKey))" +
+            " matrix=\(attachment(kCVImageBufferYCbCrMatrixKey))" +
+            " outputCG=\(String(describing: cgImage.colorSpace?.name))"
+        guard pixelFormat == kCVPixelFormatType_32BGRA,
+              CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else {
+            return metadata + " samples=unavailable"
+        }
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer), width > 0, height > 0 else {
+            return metadata + " samples=unavailable"
+        }
+        let pixels = base.assumingMemoryBound(to: UInt8.self)
+        let stride = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        let columns = 16, rows = 9
+        var sums = [[Int]](repeating: [0, 0, 0, 0, 0, 0], count: 3)
+        // 16x9 samples, separated into left/middle/right. A local pink region
+        // can be compared with an earlier normal marker without image analysis.
+        for row in 0..<rows {
+            let y = min(height - 1, ((row * 2 + 1) * height) / (rows * 2))
+            for column in 0..<columns {
+                let x = min(width - 1, ((column * 2 + 1) * width) / (columns * 2))
+                let position = y * stride + x * 4
+                let b = Int(pixels[position]), g = Int(pixels[position + 1]), r = Int(pixels[position + 2])
+                let band = min(2, x * 3 / width)
+                sums[band][0] += r; sums[band][1] += g; sums[band][2] += b
+                sums[band][3] += 1
+                if b > r + 24 && b > g + 14 { sums[band][4] += 1 }
+                if r > g + 28 && b > g + 28 && r > 45 { sums[band][5] += 1 }
+            }
+        }
+        let bands = sums.enumerated().map { index, values in
+            let n = max(1, values[3])
+            return "band\(index)=RGB(\(values[0]/n),\(values[1]/n),\(values[2]/n))/blue=\(values[4])/magenta=\(values[5])/n=\(n)"
+        }
+        return metadata + " " + bands.joined(separator: " ")
+    }
 
     func setPreferHardwareAccelerated(_ enabled: Bool) {
         preferHardwareAccelerated = enabled
@@ -2666,6 +2760,14 @@ private final class H264VideoToolboxDecoder {
             )
             let hardwareActive = backendStatus == noErr && ((backendProperty as? NSNumber)?.boolValue ?? false)
             decoderBackend = hardwareActive ? "hardware" : "software"
+            colorEpoch += 1
+            let dimensions = CMVideoFormatDescriptionGetDimensions(videoDescription)
+            onDiagnostic?("COLOR_EPOCH created epoch=\(colorEpoch) backend=\(decoderBackend) " +
+                "size=\(dimensions.width)x\(dimensions.height) " +
+                "sps_hash=\(Self.stableHash(candidateSPS)) " +
+                "pps_hash=\(Self.stableHash(candidatePPS)) " +
+                "sps=\(Self.parameterSetSignature(candidateSPS)) " +
+                "pps=\(Self.parameterSetSignature(candidatePPS))")
             onDiagnostic?("VideoToolbox session backend=\(decoderBackend) hardwareRequested=\(preferHardwareAccelerated ? 1 : 0) propertyStatus=\(backendStatus)")
 
             // Atomic promotion: only now retire the prior VideoToolbox session.
@@ -3048,6 +3150,17 @@ private final class H264VideoToolboxDecoder {
                 onDiagnostic?("Decoded pixel buffer could not be converted to CGImage count=\(imageConversionErrors) outputCallbacks=\(outputCallbackFrames)")
             }
             return
+        }
+        // This never modifies the image. Keep raw decoded color metadata separate
+        // from the appearance filter; log every 6s and on the next user marker.
+        let marker = nextColorTelemetryMarker
+        if marker != nil || now - lastColorTelemetryUptime >= 6.0 {
+            nextColorTelemetryMarker = nil
+            lastColorTelemetryUptime = now
+            onDiagnostic?("COLOR_FRAME_SAMPLE epoch=\(colorEpoch) backend=\(decoderBackend) " +
+                "frame=\(outputCallbackFrames) au=\(submittedAccessUnits) " +
+                "marker=\(marker ?? "periodic") " +
+                decodedColorTelemetry(pixelBuffer, cgImage: cgImage))
         }
         onFrame?(UIImage(cgImage: cgImage))
     }

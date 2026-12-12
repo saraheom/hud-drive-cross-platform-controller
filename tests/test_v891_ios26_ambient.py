@@ -13,11 +13,14 @@ def test_smooth_animation_engine_is_main_actor_isolated():
     assert "private func startSynchronizedBreathSession()" in source
 
 
-def test_temporary_ci_uses_xcode26_ambient_project():
+def test_ambient_compatibility_ci_uses_xcode27_sdk_without_changing_source_gate():
     workflow = (ROOT / ".github/workflows/ios-ci.yml").read_text()
-    assert "runs-on: macos-26" in workflow
+    assert "runs-on: xcode-27" in workflow
     assert "project-ios26-ambient.yml" in workflow
-    assert "runs-on: xcode-27" not in workflow
+    assert 'test "${IOS_SDK%%.*}" -eq 27' in workflow
+    assert 'test "${SIM_SDK%%.*}" -eq 27' in workflow
+    assert "AMBIENT_IOS26_TEST" in workflow
+    assert "Print :UILaunchScreen" in workflow
 
 
 def test_future_xcode27_ci_is_manual_only():
@@ -36,13 +39,17 @@ def test_ios26_project_excludes_real_capture_source():
     assert "screen-capture" not in spec
 
 
-def test_ios26_testflight_uses_reserved_monotonic_build_range():
+def test_ios27_sdk_ambient_testflight_preserves_reserved_monotonic_build_range():
     workflow = (ROOT / ".github/workflows/ios-testflight-ambient-ios26.yml").read_text()
     assert "IOS_BUILD_NUMBER=$((1000 + GITHUB_RUN_NUMBER))" in workflow
     assert "Set :CFBundleVersion $IOS_BUILD_NUMBER" in workflow
     assert 'CURRENT_PROJECT_VERSION="$IOS_BUILD_NUMBER"' in workflow
     assert 'test "$VERSION" = "$IOS_BUILD_NUMBER"' in workflow
     assert 'CURRENT_PROJECT_VERSION="${{ github.run_number }}"' not in workflow
+    assert "runs-on: xcode-27" in workflow
+    assert 'iphoneos27.*' in workflow
+    assert 'Print :DTSDKName' in workflow
+    assert 'Print :UILaunchScreen' in workflow
 
 
 def test_future_xcode27_testflight_uses_same_monotonic_build_strategy():

@@ -1,4 +1,4 @@
-name: iOS CI — Ambient Test (Xcode 26)
+name: iOS CI — Ambient Test (iOS 27 SDK)
 
 on:
   workflow_dispatch:
@@ -10,7 +10,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: xcode-27
     env:
       HUD_BUNDLE_ID: com.example.hudcontroller
     steps:
@@ -21,25 +21,24 @@ jobs:
       - name: Validate Swift source-test contracts
         run: python3 scripts/validate_swift_test_source_assertions.py
 
-      - name: Select Xcode 26 toolchain
+      - name: Select stable Xcode 27 toolchain
         shell: bash
         run: |
           set -euo pipefail
-          SELECTED="$(find /Applications -maxdepth 1 -type d -name 'Xcode_26*.app' -print | sort -V | tail -1)"
-          if [[ -n "$SELECTED" ]]; then
-            echo "Selecting $SELECTED"
-            sudo xcode-select -s "$SELECTED/Contents/Developer"
+          # Prefer the last Apple-approved stable Xcode 27.2 release, not a 27.3 beta.
+          # If the runner rotates its toolchains, use its Xcode 27 default.
+          if [[ -d /Applications/Xcode_27.2.app ]]; then
+            sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
           else
-            echo "No explicit Xcode_26*.app bundle found; checking runner default."
+            echo "Xcode 27.2 app not present; checking the xcode-27 runner default."
           fi
-
           xcodebuild -version
           IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-version)"
           SIM_SDK="$(xcrun --sdk iphonesimulator --show-sdk-version)"
           echo "iPhoneOS SDK: $IOS_SDK"
           echo "Simulator SDK: $SIM_SDK"
-          test "${IOS_SDK%%.*}" -eq 26
-          test "${SIM_SDK%%.*}" -eq 26
+          test "${IOS_SDK%%.*}" -eq 27
+          test "${SIM_SDK%%.*}" -eq 27
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -52,12 +51,12 @@ jobs:
           test -f ios/HUDController/AmbientTest/ExternalNavigationCaptureIOS26Stub.swift
           test -f ios/HUDController/AmbientTest/HudNavigationViewIOS26.swift
           if grep -q 'screen-capture' ios/project-ios26-ambient.yml; then
-            echo "ERROR: temporary iOS 26 ambient project must not request the screen-capture background mode."
+            echo "ERROR: production ambient-compatibility target must not request the screen-capture background mode."
             exit 1
           fi
           echo "iOS 27 ScreenCaptureKit path is excluded from the temporary ambient-test target."
 
-      - name: Generate iOS 26 ambient-test project
+      - name: Generate production ambient-compatibility project with iOS 27 SDK
         working-directory: ios
         run: xcodegen generate --spec project-ios26-ambient.yml
 
@@ -73,7 +72,9 @@ jobs:
             | tee "$RUNNER_TEMP/build-settings.txt"
           grep -q 'AMBIENT_IOS26_TEST' "$RUNNER_TEMP/build-settings.txt"
           grep -q 'IPHONEOS_DEPLOYMENT_TARGET = 17.0' "$RUNNER_TEMP/build-settings.txt"
-          echo "Temporary ambient-test compilation condition is active."
+          echo "The legacy AMBIENT_IOS26_TEST flag preserves established features under Xcode 27."
+          /usr/libexec/PlistBuddy -c 'Print :UILaunchScreen' HUDController/Info.plist >/dev/null
+          echo "Required iOS 27 launch screen key verified in the generated Info.plist."
 
       - name: Select available iPhone Simulator
         shell: bash

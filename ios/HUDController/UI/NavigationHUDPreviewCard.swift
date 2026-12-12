@@ -58,6 +58,7 @@ struct NavigationHUDPreviewCard: View {
 
                 presetQuickSwitch
                 mapModeRelayControls
+                colorDiagnosticControls
 
                 DisclosureGroup(isExpanded: $showMapCustomization) {
                     VStack(alignment: .leading, spacing: 14) {
@@ -508,9 +509,9 @@ struct NavigationHUDPreviewCard: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
 
-            // Daily controls only. Test buttons, decoder telemetry, the legacy
-            // FPS picker and manual diagnostic ZIP capture are intentionally
-            // absent from the main Map Mode card; app logging remains active.
+            // The daily map controls remain compact. A separate bounded
+            // color-diagnostic section is exposed only for the field study;
+            // legacy FPS, decoder resets and experimental probes stay hidden.
             HStack {
                 Text("Map stream")
                     .font(.caption)
@@ -535,6 +536,53 @@ struct NavigationHUDPreviewCard: View {
             if previous != nil && next == nil {
                 state.saveMapModeAdapterWiFiCredentials(ssid: u2wSSID, password: u2wPassword)
             }
+        }
+        .padding(10)
+        .background(.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var colorDiagnosticControls: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Live Map Color Diagnosis", systemImage: "waveform.path.ecg.rectangle")
+                .font(.subheadline.weight(.semibold))
+            Text("Diagnostic capture only • does not restart or modify CarPlay video.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                Button("Capture Normal Reference") {
+                    state.recordLiveMapColorCheckpoint(isFault: false)
+                }
+                .disabled(state.mainVideo.latestFrame == nil)
+                Button("Mark Color Issue") {
+                    state.recordLiveMapColorCheckpoint(isFault: true)
+                }
+                .disabled(state.mainVideo.latestFrame == nil)
+            }
+            .font(.caption)
+            .buttonStyle(.bordered)
+            .tint(accent)
+            Text(state.liveMapColorMarkerStatus)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Button {
+                state.collectLiveMapDiagnosticBundle()
+            } label: {
+                Label("Collect Diagnostic ZIP", systemImage: "square.and.arrow.down")
+            }
+            .buttonStyle(.bordered)
+            .disabled(state.liveMapDiagnosticCollecting)
+            if let url = state.liveMapDiagnosticBundleURL {
+                ShareLink(item: url) {
+                    Label("Share Diagnostic ZIP", systemImage: "square.and.arrow.up")
+                }
+                .font(.subheadline.weight(.semibold))
+            }
+            Text(state.liveMapDiagnosticStatus)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Text("Use only while safely parked. After marking an issue, leave the map running briefly so the post-event H.264 evidence is recorded; then collect and share the ZIP.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
         }
         .padding(10)
         .background(.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
