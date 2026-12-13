@@ -565,6 +565,19 @@ struct NavigationHUDPreviewCard: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
             Button {
+                state.recoverLiveMapColorsManually()
+            } label: {
+                Label("Recover Live Map Colors (test)", systemImage: "arrow.clockwise.circle")
+            }
+            .buttonStyle(.bordered)
+            .disabled(!state.mainVideo.canRequestManualColorRecovery || state.liveMapDiagnosticCollecting)
+            Text(state.mainVideo.manualColorRecoveryStatus)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Text("Park first. One manual attempt fetches read-only H.264 history and resets the iPhone decoder only if a validated IDR and live-byte overlap are proven. Otherwise the existing stream stays intact. Two tries per Map Mode session, at least 90 seconds apart.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Button {
                 state.collectLiveMapDiagnosticBundle()
             } label: {
                 Label("Collect Diagnostic ZIP", systemImage: "square.and.arrow.down")

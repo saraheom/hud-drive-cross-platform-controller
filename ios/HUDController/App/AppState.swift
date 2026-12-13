@@ -942,6 +942,23 @@ final class AppState {
             : "Normal reference saved • ready for your drive"
     }
 
+    /// Explicit only, never a periodic automatic color classifier or reset.
+    /// Preserve a before-image first. The worker will refuse a destructive
+    /// decoder reset if no independently validated recent IDR is available.
+    func recoverLiveMapColorsManually() {
+        guard !liveMapDiagnosticCollecting else {
+            liveMapDiagnosticStatus = "Finish diagnostic export before trying color recovery"
+            return
+        }
+        guard mainVideo.canRequestManualColorRecovery else {
+            _ = mainVideo.requestManualColorRecovery() // reports the precise refusal
+            return
+        }
+        recordLiveMapColorCheckpoint(isFault: true)
+        logger.log("MANUAL COLOR RECOVERY", "Parked user requested proof-gated same-TCP decoder recovery; adapter and HUD relay unchanged")
+        _ = mainVideo.requestManualColorRecovery()
+    }
+
     func collectLiveMapDiagnosticBundle() {
         guard !liveMapDiagnosticCollecting else { return }
         liveMapDiagnosticCollecting = true
@@ -2415,7 +2432,7 @@ final class AppState {
             let ended = Date()
             let manifest = [
                 "HUD OBD internal probe v4",
-                "appVersion=v90.35.3.24.50",
+                "appVersion=v90.35.3.24.51",
                 "started=\(started.ISO8601Format())",
                 "ended=\(ended.ISO8601Format())",
                 "durationSeconds=\(String(format: "%.1f", ended.timeIntervalSince(started)))",
