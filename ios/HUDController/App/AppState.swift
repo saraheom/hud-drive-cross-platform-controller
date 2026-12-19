@@ -81,6 +81,10 @@ final class AppState {
     // response for >12 s) fail safe to stock Navigation/Freeride and perform one
     // bounded viewer rejoin without disturbing MainVideo or the iPhone renderer.
     private var hudU2WDisplayHealthTask: Task<Void, Never>?
+    // v24.52: Existing health monitor starts only AFTER current-session ready.
+    // Monitor never-ready automatic starts separately (e.g. U2W replugged
+    // after the HUD joined) without touching established/healthy sessions.
+    private var hudU2WPendingSessionMonitorTask: Task<Void, Never>?
     private var hudU2WDisplayRecoveryTask: Task<Void, Never>?
     private var hudU2WCurrentSessionWasReady = false
     private var hudU2WReadySessionID = "—"
@@ -489,6 +493,8 @@ final class AppState {
             self.hudU2WSTAStatusTask = nil
             self.hudU2WJoinRecoveryTask?.cancel()
             self.hudU2WJoinRecoveryTask = nil
+            self.hudU2WPendingSessionMonitorTask?.cancel()
+            self.hudU2WPendingSessionMonitorTask = nil
             self.hudSTAPersistenceTestTask?.cancel()
             self.hudSTAPersistenceTestTask = nil
             self.hudSTAPersistenceTestActive = false
@@ -1399,6 +1405,8 @@ final class AppState {
         hudU2WAutomaticJoinRecoveryCount = 0
         hudU2WDisplayHealthTask?.cancel()
         hudU2WDisplayHealthTask = nil
+        hudU2WPendingSessionMonitorTask?.cancel()
+        hudU2WPendingSessionMonitorTask = nil
         hudU2WDisplayRecoveryTask?.cancel()
         hudU2WDisplayRecoveryTask = nil
         hudU2WCurrentSessionWasReady = false
@@ -1468,6 +1476,7 @@ final class AppState {
             let prewarmStartCount = self.hudU2WFrameRelay.sentFrameCount
             self.hudU2WFrameRelay.start()
             self.hudU2WLiveRelayActive = true
+            self.startHUDU2WPendingSessionMonitor()
             self.updateMapModeIdleTimerPolicy(reason: "Map Mode relay active")
             self.startHUDU2WRelayFrameLoop()
             self.hudU2WSTAStatus = "Preparing first HUD Map Mode frame…"
@@ -1637,6 +1646,81 @@ final class AppState {
                 }
                 self.logger.log("HUD/U2W STA", "AUTO JOIN RECOVERY status probe checkpoint=\(checkpoint)")
                 self.requestHUDU2WSTAStatus()
+            }
+        }
+    }
+
+    /// Reconcile an automatic Map Mode session which has NEVER displayed a
+    /// current-session MJPEG frame.  The steady-state monitor cannot handle
+    /// this state because it intentionally starts only after a healthy viewer.
+    /// We do not send mode packets while the adapter is unreachable or while
+    /// startup/join/recovery tasks are active. A healthy stream incurs no extra
+    /// work beyond a sleeping, one-shot control task.
+    private func startHUDU2WPendingSessionMonitor() {
+        hudU2WPendingSessionMonitorTask?.cancel()
+        guard automaticMapModeEnabled else { return }
+        let generation = hudU2WMapModeAttemptGeneration
+        hudU2WPendingSessionMonitorTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.hudU2WMapModeAttemptGeneration == generation {
+                    self.hudU2WPendingSessionMonitorTask = nil
+                }
+            }
+            let startedAt = Date()
+            var consecutiveReachableChecks = 0
+            while !Task.isCancelled,
+                  self.hudU2WMapModeAttemptGeneration == generation,
+                  self.automaticMapModeEnabled,
+                  self.hudU2WLiveRelayActive,
+                  self.bluetooth.state == .connected {
+                try? await Task.sleep(for: .seconds(6))
+                guard !Task.isCancelled,
+                      self.hudU2WMapModeAttemptGeneration == generation,
+                      self.hudU2WLiveRelayActive else { return }
+                if self.hudU2WCurrentSessionWasReady { return }
+                // Normal DHCP, viewer discovery and the existing one-shot
+                // mode4->mode6 join are allowed to settle first.
+                // primeHUDU2WKivicViewer retains its completed Task handle
+                // until an explicit reset. Checking `hudU2WKivicKickTask == nil`
+                // here would permanently suppress recovery for a never-ready
+                // session after the first viewer probe finished. The 48-second
+                // grace period already exceeds that bounded viewer probe.
+                guard Date().timeIntervalSince(startedAt) >= 48,
+                      self.hudU2WSTAStatusTask == nil,
+                      self.hudU2WJoinRecoveryTask == nil,
+                      self.hudU2WDisplayRecoveryTask == nil else { continue }
+                let relay = await self.u2wHUDRelayStatus()
+                guard !Task.isCancelled,
+                      self.hudU2WMapModeAttemptGeneration == generation,
+                      self.hudU2WLiveRelayActive else { return }
+                if relay.currentSessionReady {
+                    self.hudU2WCurrentSessionWasReady = true
+                    self.hudU2WReadySessionID = relay.sessionID
+                    self.hudU2WSTAStatus = "Connected — current HUD stream active"
+                    self.logger.log("MAP AUTO", "NEVER_READY_MONITOR found ready current session=\(relay.sessionID); no mode restart")
+                    self.startHUDU2WDisplayHealthMonitor()
+                    return
+                }
+                // If the adapter is missing, wait. HTTP timeouts do not prove
+                // that the HUD is disconnected. In addition to two independent
+                // status checks, require the JPEG ingress TCP/15331 to be back:
+                // a stale CGI endpoint during a partial adapter reboot is NOT
+                // enough to spend the limited automatic recovery budget.
+                let ingressReady = self.hudU2WFrameRelay.connected
+                consecutiveReachableChecks = relay.sessionID == "—" || !ingressReady
+                    ? 0 : consecutiveReachableChecks + 1
+                guard consecutiveReachableChecks >= 2 else { continue }
+                consecutiveReachableChecks = 0
+                if self.hudU2WDisplayRecoveryCount >= 2 {
+                    self.logger.log("MAP AUTO", "NEVER_READY_MONITOR recovery budget exhausted; leaving stock navigation safely available")
+                    return
+                }
+                self.logger.log(
+                    "MAP AUTO",
+                    "NEVER_READY_MONITOR adapter reachable, HUD current session not ready after \(Int(Date().timeIntervalSince(startedAt)))s; bounded viewer rejoin"
+                )
+                self.scheduleHUDU2WDisplayHealthRecovery(reason: "adapter returned but automatic Map Mode current session never became ready")
             }
         }
     }
@@ -2654,6 +2738,8 @@ final class AppState {
         hudU2WJoinRecoveryTask = nil
         hudU2WDisplayHealthTask?.cancel()
         hudU2WDisplayHealthTask = nil
+        hudU2WPendingSessionMonitorTask?.cancel()
+        hudU2WPendingSessionMonitorTask = nil
         hudU2WDisplayRecoveryTask?.cancel()
         hudU2WDisplayRecoveryTask = nil
         hudU2WCurrentSessionWasReady = false

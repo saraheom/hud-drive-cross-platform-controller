@@ -19,11 +19,15 @@ def test_seq1428_moving_near_turn_stall_has_bounded_release_policy():
     assert "Route feed stale — waiting for fresh maneuver" in RGD
 
 
-def test_stoplight_or_far_maneuver_does_not_meet_stall_gate():
-    # The stale path requires BOTH motion and a near-turn snapshot; unchanged
-    # sequence alone is intentionally not enough because Apple Maps can hold at lights.
-    assert "sequenceAge >= movingStagnationAge, nearTurn, speedMph >= movingStagnationMinimumSpeedMph" in RGD
+def test_stoplight_or_far_maneuver_requires_real_movement_evidence():
+    # Near-turn freezes retain the existing 10-second/7mph guard. Far-turn
+    # freezes now require 45s plus at least 150m of sampled vehicle motion.
+    # An unchanged HTTP response while stopped remains insufficient evidence.
+    assert "nearTurnStall || longTravelStall" in RGD
     assert "snapshot.distanceToManeuverMeters <= movingStagnationNearManeuverMeters" in RGD
+    assert "observedMovingDistance >= longStallMinimumTravelMeters" in RGD
+    assert "stalledMovingDistanceMetersBySource[kind, default: 0]" in RGD
+    assert "staleSequenceBySource[kind] == snapshot.sequence" in RGD
     assert "successful HTTP response is therefore not sufficient liveness evidence" in RGD
 
 

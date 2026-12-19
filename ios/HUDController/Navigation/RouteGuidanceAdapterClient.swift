@@ -157,6 +157,13 @@ final class RouteGuidanceAdapterClient {
     private var lastSequenceProgressAtBySource: [SourceKind: Date] = [:]
     private var stagnationConfirmationsBySource: [SourceKind: Int] = [:]
     private var staleSequenceBySource: [SourceKind: Int] = [:]
+    // v24.52: Avoid treating repeated HTTP 200 as fresh guidance when the
+    // adapter publisher freezes far from a maneuver. Count only actual moving
+    // distance while the sequence stays fixed, with stoplight-safe thresholds.
+    private var stalledMovingDistanceMetersBySource: [SourceKind: Double] = [:]
+    private var lastStalledMotionSampleAtBySource: [SourceKind: Date] = [:]
+    private let longStallMinimumAgeSeconds: TimeInterval = 45
+    private let longStallMinimumTravelMeters = 150.0
     private var lastEndpointSuccessAt: Date?
     /// v90.35.3.24.13: supplied by AppState from the existing iPhone GPS speed pipeline.
     /// It is used only as corroborating evidence before declaring a successful-HTTP
@@ -231,6 +238,8 @@ final class RouteGuidanceAdapterClient {
         lastSequenceProgressAtBySource.removeAll()
         stagnationConfirmationsBySource.removeAll()
         staleSequenceBySource.removeAll()
+        stalledMovingDistanceMetersBySource.removeAll()
+        lastStalledMotionSampleAtBySource.removeAll()
         lastEndpointSuccessAt = nil
         transportHoldoverStartedAt = nil
         inactiveStartedAtBySource.removeAll()
@@ -386,8 +395,20 @@ final class RouteGuidanceAdapterClient {
             lastSequenceProgressAtBySource[kind] = now
             stagnationConfirmationsBySource[kind] = 0
             staleSequenceBySource[kind] = nil
+            stalledMovingDistanceMetersBySource[kind] = 0
+            lastStalledMotionSampleAtBySource[kind] = now
         }
         lastSequenceBySource[kind] = snapshot.sequence
+
+        // A stalled sequence must remain quarantined even when the car stops.
+        // The old code could briefly re-admit a stale maneuver each time the
+        // instantaneous speed dropped below 7 mph after declaring it stale.
+        if staleSequenceBySource[kind] == snapshot.sequence {
+            snapshots.removeValue(forKey: kind)
+            pruneAndSelect(now: now)
+            status = "Route Guidance frozen — waiting for new adapter sequence"
+            return
+        }
 
         // v90.35.3.24.13 regression: the 2026-09-26 Google Maps feed recovered
         // from a short HTTP timeout but then served the same seq=1428 / 15 m Adams
@@ -403,7 +424,17 @@ final class RouteGuidanceAdapterClient {
             let speedMph = max(0, vehicleSpeedMphProvider?() ?? 0)
             let nearTurn = snapshot.distanceToManeuverMeters > 0 &&
                 snapshot.distanceToManeuverMeters <= movingStagnationNearManeuverMeters
-            if sequenceAge >= movingStagnationAge, nearTurn, speedMph >= movingStagnationMinimumSpeedMph {
+            let priorSample = lastStalledMotionSampleAtBySource[kind] ?? now
+            let interval = min(1.5, max(0, now.timeIntervalSince(priorSample)))
+            lastStalledMotionSampleAtBySource[kind] = now
+            if speedMph >= movingStagnationMinimumSpeedMph {
+                stalledMovingDistanceMetersBySource[kind, default: 0] += Double(speedMph) * 0.44704 * interval
+            }
+            let observedMovingDistance = stalledMovingDistanceMetersBySource[kind, default: 0]
+            let nearTurnStall = sequenceAge >= movingStagnationAge && nearTurn
+            let longTravelStall = sequenceAge >= longStallMinimumAgeSeconds &&
+                observedMovingDistance >= longStallMinimumTravelMeters
+            if (nearTurnStall || longTravelStall), speedMph >= movingStagnationMinimumSpeedMph {
                 let confirmations = (stagnationConfirmationsBySource[kind] ?? 0) + 1
                 stagnationConfirmationsBySource[kind] = confirmations
                 if confirmations >= movingStagnationConfirmations {
@@ -413,7 +444,7 @@ final class RouteGuidanceAdapterClient {
                     if !alreadyDeclared {
                         logger.log(
                             "CARPLAY RGD STALE",
-                            "DECLARED stale source=\(kind.rawValue) seq=\(snapshot.sequence) age=\(String(format: "%.1f", sequenceAge))s speed=\(speedMph)mph maneuverDistance=\(snapshot.distanceToManeuverMeters)m currentRoad=\(snapshot.currentRoad) action=release-obsolete-HUD-guidance-until-sequence-advances"
+                            "DECLARED stale source=\(kind.rawValue) seq=\(snapshot.sequence) age=\(String(format: "%.1f", sequenceAge))s movingDistance=\(Int(observedMovingDistance))m speed=\(speedMph)mph maneuverDistance=\(snapshot.distanceToManeuverMeters)m currentRoad=\(snapshot.currentRoad) action=release-obsolete-HUD-guidance-until-sequence-advances"
                         )
                     }
                     lastError = "Route Guidance sequence stalled while vehicle continued moving"
