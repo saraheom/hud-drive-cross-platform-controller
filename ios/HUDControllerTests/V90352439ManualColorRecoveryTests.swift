@@ -32,7 +32,7 @@ final class V90352439ManualColorRecoveryTests: XCTestCase {
         XCTAssertTrue(video.contains("MANUAL_COLOR_RECOVERY SKIPPED overlap_not_proven_decoder_preserved"))
         XCTAssertTrue(video.contains("MANUAL_COLOR_RECOVERY RESET_ATTEMPTED verified_history_idr_preserved_tcp"))
         XCTAssertTrue(video.contains("manualColorRecoveryRequested = manualColorRecovery"))
-        XCTAssertTrue(video.contains(#"self.feedStartupBytes(bridge, generation: self.connectionGeneration, source: "manual-color-no-idr-live-bridge")"#))
+        XCTAssertFalse(video.contains(#"self.feedStartupBytes(bridge, generation: self.connectionGeneration, source: "manual-color-no-idr-live-bridge")"#))
         XCTAssertTrue(video.contains("manualColorRecoveryAwaitingFrame"))
         XCTAssertTrue(video.contains("decoded_frame_confirmed"))
     }

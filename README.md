@@ -1,4 +1,10 @@
-# HUD Controller — Full repository source, v90.35.3.24.37 (Custom Filter + Video Recovery)
+# HUD Controller v90.35.3.24.53
+
+See [release notes and parked checks](V90_35_3_24_53_RELEASE.md) for the current test version. Keep the existing U2W installation.
+
+## Previous release history
+
+## HUD Controller — Full repository source, v90.35.3.24.37 (Custom Filter + Video Recovery)
 
 This is a **complete, ready-to-copy repository source tree**, not an installer-only update. The changes have already been applied to the Swift source files and the selected HUD/navigation app icon has been installed in `Assets.xcassets/AppIcon.appiconset`.
 

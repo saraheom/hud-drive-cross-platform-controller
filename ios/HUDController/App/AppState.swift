@@ -1315,7 +1315,15 @@ final class AppState {
                     self.hudU2WSTAStatus = "Adapter unavailable after 90 s — Navigation retained"
                     self.logger.log("MAP AUTO", "readiness timeout after \(readinessAttempt) checks; Navigation/OBD preserved")
                     self.showNativeMapModeStartupMessage(stage: "unavailable", detail: "Map Mode unavailable")
-                    return
+                    // Keep Auto armed for a late adapter with one read-only check every 30 s.
+                    try? await Task.sleep(for: .seconds(30))
+                    guard !Task.isCancelled, self.automaticMapModeScheduleGeneration == generation,
+                          self.automaticMapModeEnabled, self.bluetooth.state == .connected,
+                          !self.hudU2WLiveRelayActive, !self.firmwareMaintenanceActive else { return }
+                    let probe = await self.u2wHUDRelayStatus()
+                    guard !Task.isCancelled, self.automaticMapModeScheduleGeneration == generation else { return }
+                    if probe.sessionID != "—" { self.automaticMapModeRetryDeadline = Date().addingTimeInterval(90) }
+                    continue
                 }
                 readinessAttempt += 1
                 // Read-only CGI is intentionally independent of the iOS Internet
@@ -1325,9 +1333,9 @@ final class AppState {
                     var request = URLRequest(url: URL(string: "http://192.168.50.2/cgi-bin/u2whud-status.cgi")!)
                     request.timeoutInterval = 3
                     request.cachePolicy = .reloadIgnoringLocalCacheData
-                    let (_, response) = try await URLSession.shared.data(for: request)
+                    let (body, response) = try await URLSession.shared.data(for: request)
                     let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-                    ready = (200...299).contains(status)
+                    ready = (200...299).contains(status) && Self.recognizesHUDRelay(String(decoding: body, as: UTF8.self))
                     if !ready {
                         self.logger.log("MAP AUTO", "adapter preflight HTTP=\(status) check=\(readinessAttempt)")
                     }
@@ -1433,12 +1441,16 @@ final class AppState {
                     // Re-arm readiness checks only for failed automatic starts.
                     if automaticAttempt, let failure = automaticStartFailure,
                        self.automaticMapModeEnabled,
-                       self.bluetooth.state == .connected,
-                       Date() < self.automaticMapModeRetryDeadline {
+                       self.bluetooth.state == .connected, !Task.isCancelled {
                         self.automaticMapModeAttemptedOnThisConnection = false
                         self.nativeMapModeMessageStage = ""
                         self.logger.log("MAP AUTO", "rearming readiness after start rejection: \(failure)")
-                        self.scheduleAutomaticMapModeStart(reason: "relay start retry")
+                        if Date() < self.automaticMapModeRetryDeadline {
+                            self.scheduleAutomaticMapModeStart(reason: "relay start retry")
+                        } else {
+                            self.automaticMapModeRetryDeadline = Date().addingTimeInterval(6)
+                            self.scheduleAutomaticMapModeStart(reason: "late adapter after prewarm")
+                        }
                     }
                 }
             }
@@ -1508,6 +1520,7 @@ final class AppState {
             }
 
             guard firstFrameDelivered else {
+                automaticStartFailure = "JPEG prewarm"
                 self.logger.log(
                     "HUD/U2W STA",
                     "Map Mode prewarm failed: TCP/15331 delivered no JPEG after bounded recovery; stock Navigation retained; MainVideo state is independent"
@@ -1663,7 +1676,7 @@ final class AppState {
         hudU2WPendingSessionMonitorTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                if self.hudU2WMapModeAttemptGeneration == generation {
+                if !Task.isCancelled, self.hudU2WMapModeAttemptGeneration == generation {
                     self.hudU2WPendingSessionMonitorTask = nil
                 }
             }
@@ -1694,7 +1707,10 @@ final class AppState {
                 guard !Task.isCancelled,
                       self.hudU2WMapModeAttemptGeneration == generation,
                       self.hudU2WLiveRelayActive else { return }
-                if relay.currentSessionReady {
+                if self.hudU2WCurrentSessionWasReady { return }
+                guard self.automaticMapModeEnabled, self.bluetooth.state == .connected,
+                      self.hudU2WDisplayRecoveryTask == nil else { continue }
+                if relay.currentSessionReady && self.hudU2WFrameRelay.connected {
                     self.hudU2WCurrentSessionWasReady = true
                     self.hudU2WReadySessionID = relay.sessionID
                     self.hudU2WSTAStatus = "Connected — current HUD stream active"
@@ -1702,13 +1718,9 @@ final class AppState {
                     self.startHUDU2WDisplayHealthMonitor()
                     return
                 }
-                // If the adapter is missing, wait. HTTP timeouts do not prove
-                // that the HUD is disconnected. In addition to two independent
-                // status checks, require the JPEG ingress TCP/15331 to be back:
-                // a stale CGI endpoint during a partial adapter reboot is NOT
-                // enough to spend the limited automatic recovery budget.
-                let ingressReady = self.hudU2WFrameRelay.connected
-                consecutiveReachableChecks = relay.sessionID == "—" || !ingressReady
+                // A reboot can leave 15331 closed until u2whud-start.cgi runs.
+                // Only recognized, uncached control responses count as evidence.
+                consecutiveReachableChecks = relay.sessionID == "—"
                     ? 0 : consecutiveReachableChecks + 1
                 guard consecutiveReachableChecks >= 2 else { continue }
                 consecutiveReachableChecks = 0
@@ -1748,16 +1760,22 @@ final class AppState {
                 // A timed-out CGI request is *indeterminate*, not evidence
                 // that the HUD actually disconnected. The Oct-30 startup
                 // reverted to Freeride after two relay status timeouts.
+                guard !Task.isCancelled, self.hudU2WLiveRelayActive else { return }
                 let statusUnavailable = relay.sessionID == "—"
                 if statusUnavailable {
                     inconclusiveStatusFailures += 1
                     self.logger.log("MAP MODE HEALTH", "RELAY_STATUS_UNAVAILABLE count=\(inconclusiveStatusFailures); keep current Map Mode while probing")
+                    consecutiveViewerFailures = 0
                     if inconclusiveStatusFailures < 5 { continue }
+                    // Recheck the JPEG socket without toggling a healthy HUD.
+                    self.hudU2WFrameRelay.ensureConnection(reason: "inconclusive HTTP status")
+                    inconclusiveStatusFailures = 0
+                    continue
                 } else {
                     inconclusiveStatusFailures = 0
                 }
                 let sameSession = self.hudU2WReadySessionID == "—" || relay.sessionID == self.hudU2WReadySessionID
-                let viewerHealthy = !statusUnavailable && sameSession && relay.currentSessionReady
+                let viewerHealthy = !statusUnavailable && sameSession && relay.currentSessionReady && self.hudU2WFrameRelay.connected
                 if viewerHealthy {
                     consecutiveViewerFailures = 0
                 } else {
@@ -1818,15 +1836,24 @@ final class AppState {
     private func retryAutomaticHUDViewerAfterFailure(reason: String) {
         guard automaticMapModeEnabled, hudU2WLiveRelayActive,
               hudU2WDisplayRecoveryCount < 2 else { return }
+        let generation = hudU2WMapModeAttemptGeneration
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(6))
-            guard let self, !Task.isCancelled,
+            guard let self, !Task.isCancelled, self.hudU2WMapModeAttemptGeneration == generation,
                   self.automaticMapModeEnabled,
                   self.hudU2WLiveRelayActive,
                   self.bluetooth.state == .connected,
                   self.hudU2WDisplayRecoveryTask == nil,
                   !self.hudU2WCurrentSessionWasReady,
                   self.hudU2WDisplayRecoveryCount < 2 else { return }
+            let probe = await self.u2wHUDRelayStatus()
+            guard !Task.isCancelled, self.hudU2WMapModeAttemptGeneration == generation,
+                  self.automaticMapModeEnabled, self.hudU2WLiveRelayActive,
+                  !self.hudU2WCurrentSessionWasReady else { return }
+            guard probe.sessionID != "—" else {
+                self.startHUDU2WPendingSessionMonitor()
+                return
+            }
             self.logger.log("HUD/U2W HEALTH", "AUTOMATIC_REJOIN_RETRY after transient failure reason=\(reason)")
             self.scheduleHUDU2WDisplayHealthRecovery(reason: "automatic retry: \(reason)")
         }
@@ -1848,9 +1875,10 @@ final class AppState {
 
         hudU2WDisplayRecoveryCount += 1
         let recoveryNumber = hudU2WDisplayRecoveryCount
+        let generation = hudU2WMapModeAttemptGeneration
         hudU2WDisplayRecoveryTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.hudU2WDisplayRecoveryTask = nil }
+            defer { if self.hudU2WMapModeAttemptGeneration == generation { self.hudU2WDisplayRecoveryTask = nil } }
             guard self.hudU2WLiveRelayActive, self.bluetooth.state == .connected else { return }
 
             self.hudU2WCurrentSessionWasReady = false
@@ -1877,7 +1905,9 @@ final class AppState {
                 let url = URL(string: "http://192.168.50.2/cgi-bin/u2whud-start.cgi")!
                 var request = URLRequest(url: url)
                 request.timeoutInterval = 3
+                request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
                 let (_, response) = try await URLSession.shared.data(for: request)
+                guard !Task.isCancelled, self.hudU2WMapModeAttemptGeneration == generation, self.hudU2WLiveRelayActive else { return }
                 let code = (response as? HTTPURLResponse)?.statusCode ?? 0
                 self.logger.log("HUD/U2W HEALTH", "viewer recovery #\(recoveryNumber) fresh relay session HTTP=\(code)")
                 guard (200...299).contains(code) else {
@@ -1886,12 +1916,26 @@ final class AppState {
                     return
                 }
             } catch {
+                guard !Task.isCancelled, self.hudU2WMapModeAttemptGeneration == generation else { return }
                 self.logger.log("HUD/U2W HEALTH", "viewer recovery #\(recoveryNumber) relay start failed: \(error.localizedDescription)")
                 self.hudU2WSTAStatus = "HUD viewer restart unreachable — retrying if adapter recovers"
                 self.retryAutomaticHUDViewerAfterFailure(reason: "relay start network failure")
                 return
             }
 
+            let sentBefore = self.hudU2WFrameRelay.sentFrameCount
+            self.hudU2WFrameRelay.ensureConnection(reason: "viewer recovery after adapter return")
+            self.mainVideo.repairTerminalTransportIfNeeded()
+            for _ in 0..<20 {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled, self.hudU2WMapModeAttemptGeneration == generation,
+                      self.hudU2WLiveRelayActive, self.bluetooth.state == .connected else { return }
+                if self.hudU2WFrameRelay.sentFrameCount > sentBefore { break }
+            }
+            guard self.hudU2WFrameRelay.sentFrameCount > sentBefore else {
+                self.retryAutomaticHUDViewerAfterFailure(reason: "no fresh JPEG after adapter return")
+                return
+            }
             let savedCredentials = HUDU2WAdapterWiFiCredentials.current()
             let cleanSSID = savedCredentials.ssid
             let cleanPassword = savedCredentials.password
@@ -1915,9 +1959,20 @@ final class AppState {
             // The normal STA callback will call primeHUDU2WKivicViewer(), which
             // sets hudU2WCurrentSessionWasReady only after the fresh session has
             // accepted a HUD client and sent a live frame.
-            for checkpoint in 1...3 {
+            for checkpoint in 1...8 {
                 try? await Task.sleep(for: .seconds(4))
                 guard !Task.isCancelled, self.hudU2WLiveRelayActive else { return }
+                if !self.hudU2WCurrentSessionWasReady {
+                    let probe = await self.u2wHUDRelayStatus()
+                    guard !Task.isCancelled, self.hudU2WMapModeAttemptGeneration == generation,
+                          self.hudU2WLiveRelayActive else { return }
+                    if probe.currentSessionReady && self.hudU2WFrameRelay.connected {
+                        self.hudU2WCurrentSessionWasReady = true
+                        self.hudU2WReadySessionID = probe.sessionID
+                        self.hudU2WSTAStatus = "Connected — current HUD stream active"
+                        self.startHUDU2WDisplayHealthMonitor()
+                    }
+                }
                 if self.hudU2WCurrentSessionWasReady {
                     self.logger.log("HUD/U2W HEALTH", "viewer recovery #\(recoveryNumber) succeeded checkpoint=\(checkpoint)")
                     self.hudU2WAutomaticViewerRecoveryCount = 0
@@ -1986,6 +2041,10 @@ final class AppState {
             guard !Task.isCancelled, self.hudU2WLiveRelayActive else { return }
             self.requestHUDU2WSTAStatus()
         }
+    }
+
+    private static func recognizesHUDRelay(_ text: String) -> Bool {
+        text.contains("U2W HUD Live Frame Relay") || text.split(whereSeparator: \.isNewline).contains { $0.hasPrefix("u2whud_version=") }
     }
 
     private struct HUDU2WRelayStatus {
@@ -2110,10 +2169,11 @@ final class AppState {
         }
         var request = URLRequest(url: url)
         request.timeoutInterval = 2
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
             guard (response as? HTTPURLResponse)?.statusCode == 200,
-                  let text = String(data: data, encoding: .utf8) else {
+                  let text = String(data: data, encoding: .utf8), Self.recognizesHUDRelay(text) else {
                 return HUDU2WRelayStatus(established: false, discoverySeen: false, clientSeen: false, liveFrameSent: false, sessionID: "—", sessionScoped: true)
             }
             func field(_ key: String) -> String? {
@@ -2158,7 +2218,9 @@ final class AppState {
                     allowDesignFallback: false
                 )
                 let freshLiveMapImage: UIImage? = {
-                    guard let age = self.mainVideo.lastFrameAgeSeconds, age < 1.5 else { return nil }
+                    let stopped = self.directELM.freshSpeedMph() == 0 && snapshot.speedMph == 0
+                    let ttl = LiveMapRecoveryPolicy.displayLifetime(stopped: stopped, live: self.mainVideo.transportPhase == "LIVE" && self.mainVideo.connected)
+                    guard let age = self.mainVideo.lastFrameAgeSeconds, age < ttl else { return nil }
                     return self.mainVideo.latestFrame
                 }()
                 if let frame = HudMapModeFrameRenderer.jpeg(
@@ -2516,7 +2578,7 @@ final class AppState {
             let ended = Date()
             let manifest = [
                 "HUD OBD internal probe v4",
-                "appVersion=v90.35.3.24.51",
+                "appVersion=v90.35.3.24.53",
                 "started=\(started.ISO8601Format())",
                 "ended=\(ended.ISO8601Format())",
                 "durationSeconds=\(String(format: "%.1f", ended.timeIntervalSince(started)))",

@@ -6,6 +6,25 @@ import CoreMedia
 import CoreImage
 import Network
 
+enum LiveMapRecoveryPolicy {
+    // first_mb_in_slice is the first ue(v) after the NAL header.
+    // Zero is encoded as one leading 1 bit. Never reset on an IDR continuation.
+    static func startsIDR(_ nal: Data) -> Bool {
+        guard let header = nal.first, header & 0x1f == 5,
+              let first = nal.dropFirst().first else { return false }
+        return first & 0x80 != 0
+    }
+
+    static func displayLifetime(stopped: Bool, live: Bool) -> TimeInterval {
+        stopped && live ? 4 : 1.5
+    }
+
+    static func canReplayColorHistory(_ stats: H264MainVideoSanitizerStats) -> Bool {
+        stats.frameNumDiscontinuities == 0 && stats.foreignReferenceRejects == 0 &&
+            stats.continuityQuarantineChainShifts == 0
+    }
+}
+
 /// v90.35.3.24.32 MainVideo client for U2W v8.40 resource-safe read-only startup bootstrap + v8.37 forensic seam capture + unchanged v8.35 helper + unchanged v8.34 Hard-Bounded Mirror + exact v8.31 raw relay. Map Mode enable/disable is the ownership boundary: MainVideo starts only for an explicit Map Mode attempt and failure never restarts/signals AppleCarPlay or Route Guidance.
 ///
 /// U2W v8.35 leaves the proven v8.34 mirror/relay bytes unchanged and adds only a bounded native keyframe-request helper. U2W v8.34 keeps the v8.33 lossless mirror fidelity and adds a hard 8-MiB write-boundary rotation independent of SPS/IDR cadence: file rotation preserves the complete
@@ -105,6 +124,10 @@ final class U2WMainVideoClient {
     // v24.31: resource-safe bootstrap arbitration. Only one snapshot HTTP fetch may
     // exist at a time, and recovery restarts are cooldown-gated so lifecycle/backend
     // events cannot fan out into concurrent 8 MiB requests.
+    private var activeHistoryID: UUID?
+    private var lastSliceGapReport = Date.distantPast
+    private var lastSliceProgress: Date?
+    private var lastTransportRepair = Date.distantPast
     private var startupSnapshotFetchTask: Task<[U2WMainVideoBootstrapSnapshot], Never>?
     private var lastReadOnlyRebootstrapAt: Date?
     private let readOnlyRebootstrapCooldown: TimeInterval = 6.0
@@ -174,7 +197,7 @@ final class U2WMainVideoClient {
         lastManualColorRecoveryAt = Date()
         manualColorRecoveryAwaitingFrame = false
         manualColorRecoveryInFlight = true
-        manualColorRecoveryStatus = "Checking retained IDR history • map may briefly pause"
+        manualColorRecoveryStatus = "Checking live keyframes and retained history"
         logger.log("MANUAL COLOR RECOVERY", "REQUEST attempt=\(manualColorRecoveryAttempts) worker=\(workerGeneration) same_tcp=1 carplay_restart=0")
         diagnosticRecorder.record("manual_color_recovery", "requested", fields: [
             "attempt": manualColorRecoveryAttempts, "worker_generation": workerGeneration,
@@ -335,6 +358,21 @@ final class U2WMainVideoClient {
         beginRelayBootstrapLoop(reason: reason)
     }
 
+    func repairTerminalTransportIfNeeded() {
+        guard running, transportPhase == "FAILED_SAFE",
+              Date().timeIntervalSince(lastTransportRepair) >= 30 else { return }
+        lastTransportRepair = Date()
+        pendingWorkerProbe = nil
+        latestFrame = nil
+        workerGeneration &+= 1
+        worker?.retireWhenQueueAvailable()
+        worker = nil
+        connected = false
+        cancelHistoryFetch()
+        transportPhase = "WAITING_RELAY"
+        beginRelayBootstrapLoop(reason: "terminal connection recovery")
+    }
+
     private func beginRelayBootstrapLoop(reason: String) {
         bootstrapTask?.cancel()
         bootstrapTask = Task { @MainActor [weak self] in
@@ -362,7 +400,7 @@ final class U2WMainVideoClient {
             if self.running, self.worker == nil {
                 self.transportPhase = "FAILED_SAFE"
                 self.status = "Live map unavailable — Navigation remains active"
-                self.logger.log("MAINVIDEO PREFLIGHT", "FAIL CLOSED: lossless-mirror raw relay unavailable after 3 attempts; no further adapter retries")
+                self.logger.log("MAINVIDEO PREFLIGHT", "FAIL CLOSED: lossless-mirror raw relay unavailable after 3 attempts; waiting for transport cooldown")
             }
         }
     }
@@ -385,7 +423,7 @@ final class U2WMainVideoClient {
         }
         startupSnapshotFetchTask = task
         let result = await task.value
-        startupSnapshotFetchTask = nil
+        if !task.isCancelled { startupSnapshotFetchTask = nil }
         return result
     }
 
@@ -403,6 +441,7 @@ final class U2WMainVideoClient {
         for (label, url) in endpoints {
             var captured = false
             for attempt in 1...(manualColorProbe ? 1 : 2) {
+                guard !Task.isCancelled else { return [] }
                 let configuration = URLSessionConfiguration.ephemeral
                 configuration.timeoutIntervalForRequest = manualColorProbe ? 3 : 4
                 configuration.timeoutIntervalForResource = manualColorProbe ? 5 : 8
@@ -436,6 +475,7 @@ final class U2WMainVideoClient {
                     if attempt < 2 { try? await Task.sleep(for: .milliseconds(100)) }
                 }
             }
+            if !captured && label == "current-generation" { break }
             if !captured {
                 logger.log("U2W BOOTSTRAP", "snapshot \(label) not captured after bounded attempts; continuing fail-safe")
             }
@@ -653,6 +693,8 @@ final class U2WMainVideoClient {
     }
 
     private func startWorker(reason: String, startupBootstrap: Bool = false) {
+        cancelHistoryFetch()
+        lastSliceProgress = nil
         worker?.retireWhenQueueAvailable()
         workerGeneration &+= 1
         pendingWorkerProbe = nil
@@ -662,14 +704,23 @@ final class U2WMainVideoClient {
         lastReceivedBytesAt = nil
 
         let worker = U2WMainVideoTCPWorker(host: "192.168.50.2", port: 15332, startupBootstrapRequested: startupBootstrap, preferHardwareDecoder: backgroundProbeMode == .hardwareDecoderBackgroundTask)
-        worker.onStartupBootstrapBufferingReady = { [weak self, weak worker] in
+        worker.onLiveHistoryWinner = { [weak self] id in
+            Task { @MainActor [weak self] in
+                guard let self, self.workerGeneration == generation, self.activeHistoryID == id else { return }
+                self.cancelHistoryFetch()
+            }
+        }
+        worker.onStartupBootstrapBufferingReady = { [weak self, weak worker] id in
             Task { @MainActor [weak self, weak worker] in
                 guard let self, let worker, self.running, self.workerGeneration == generation, self.worker === worker else { return }
                 self.logger.log("U2W BOOTSTRAP", "live TCP attached and buffering; fetching read-only previous/current generations")
+                self.activeHistoryID = id
                 let snapshotReason = self.manualColorRecoveryInFlight ? "MANUAL_COLOR_RECOVERY" : reason
                 let snapshots = await self.fetchStartupBootstrapSnapshots(reason: snapshotReason)
                 guard self.running, self.workerGeneration == generation, self.worker === worker else { return }
-                worker.applyStartupBootstrapSnapshots(snapshots)
+                guard self.activeHistoryID == id else { return }
+                self.activeHistoryID = nil
+                worker.applyStartupBootstrapSnapshots(snapshots, id: id)
             }
         }
         worker.onRawBytes = { [weak self] data in
@@ -728,6 +779,7 @@ final class U2WMainVideoClient {
                 self.acceptedSPSCount = stats.acceptedSPS
                 self.acceptedPPSCount = stats.acceptedPPS
                 self.acceptedIDRCount = stats.acceptedIDR
+                if stats.acceptedSlices != self.acceptedSliceCount { self.lastSliceProgress = Date() }
                 self.acceptedSliceCount = stats.acceptedSlices
                 self.foreignReferenceRejectCount = stats.foreignReferenceRejects
             }
@@ -775,6 +827,7 @@ final class U2WMainVideoClient {
                         guard let self else { return }
                         try? await Task.sleep(for: .milliseconds(120))
                         guard self.running, self.workerGeneration == generation else { return }
+                        guard self.transportPhase != "LIVE" else { return }
                         self.restartWorkerWithReadOnlyBootstrap(reason: "bounded codec recovery: \(reason)")
                     }
                 }
@@ -853,6 +906,13 @@ final class U2WMainVideoClient {
             Task { @MainActor [weak self] in
                 guard let self, self.running, self.workerGeneration == generation else { return }
                 self.logger.log("U2W VIDEO DEC", message)
+                if message.contains("REFERENCE CONTINUITY WARNING") || message.contains("LIVE_IDR_WON") || message.contains("COLOR_FRAME_SAMPLE") {
+                    self.diagnosticRecorder.record("color_chain", message, fields: [
+                        "frame": self.frameCount, "accepted_slices": self.acceptedSliceCount,
+                        "generation": generation, "scene": self.backgroundProbeScene,
+                        "decoder": self.decoderSummary
+                    ])
+                }
                 if message.hasPrefix("MANUAL_COLOR_RECOVERY") {
                     if message.contains("SKIPPED") || message.contains("UNAVAILABLE") || message.contains("RESET_ATTEMPTED") {
                         self.manualColorRecoveryInFlight = false
@@ -876,7 +936,7 @@ final class U2WMainVideoClient {
                         }
                     } else if message.contains("SKIPPED") {
                         self.manualColorRecoveryAwaitingFrame = false
-                        self.manualColorRecoveryStatus = "No safe IDR/overlap • original decoder preserved"
+                        self.manualColorRecoveryStatus = "No clean keyframe verified • decoder unchanged"
                     } else if message.contains("UNAVAILABLE") {
                         self.manualColorRecoveryAwaitingFrame = false
                         self.manualColorRecoveryStatus = "Recovery unavailable on this video session"
@@ -1032,6 +1092,10 @@ final class U2WMainVideoClient {
                     worker.requestQueueHeartbeat(probeID)
                 }
 
+                if self.transportPhase == "FAILED_SAFE" {
+                    self.repairTerminalTransportIfNeeded()
+                    continue
+                }
                 guard self.worker != nil else {
                     if self.transportPhase != "FAILED_SAFE", (self.bootstrapTask == nil || self.bootstrapTask?.isCancelled == true) {
                         self.beginRelayBootstrapLoop(reason: "watchdog worker missing")
@@ -1040,15 +1104,6 @@ final class U2WMainVideoClient {
                 }
 
                 guard self.connected, let connectedAt = self.connectedAt else {
-                    // On v8.31 a FAILED_SAFE/EOF state is terminal for the old
-                    // worker. A new TCP client is required; adapter status polling
-                    // cannot revive a socket that has already gone away.
-                    if self.transportPhase == "FAILED_SAFE",
-                       self.frameCount > 0,
-                       self.lastDecodedFrameAt.map({ now.timeIntervalSince($0) > 8 }) == true {
-                        self.replaceUnresponsiveVideoWorker(reason: "terminal raw TCP state; live video absent")
-                        continue
-                    }
                     if self.adapterRelayVersion.contains("v8.31") {
                         // v90.35.3.24.15: TCP_PREPARING / TCP_WAITING /
                         // WAITING_HANDSHAKE are legitimate asynchronous startup
@@ -1066,6 +1121,7 @@ final class U2WMainVideoClient {
                 let frameAge = self.lastDecodedFrameAt.map { now.timeIntervalSince($0) } ?? connectedAge
                 let byteAge = self.lastReceivedBytesAt.map { now.timeIntervalSince($0) } ?? .infinity
                 let bytesAreFresh = byteAge < 2.0
+                let slicesRecent = self.lastSliceProgress.map { now.timeIntervalSince($0) < 2.5 } ?? false
 
                 // WAITING_* is a synchronization state, not a transport failure. v8.27/v8.28
                 // deliberately drops undecodable P-slices until the next validated live IDR
@@ -1115,7 +1171,7 @@ final class U2WMainVideoClient {
                 // and do not soft-flush it out from underneath the first successful output.
                 let decoderIsEstablished = self.frameCount >= self.startupDecoderGraceFrameCount
                 let hardRecoveryThreshold = decoderIsEstablished ? self.decoderStaleFrameInterval : self.startupDecoderGraceInterval
-                if decoderIsEstablished, bytesAreFresh, frameAge >= 1.5, frameAge < hardRecoveryThreshold,
+                if decoderIsEstablished, bytesAreFresh, slicesRecent, frameAge >= 1.5, frameAge < hardRecoveryThreshold,
                    self.lastDecoderSoftFlushAt == nil {
                     self.lastDecoderSoftFlushAt = now
                     self.logger.log(
@@ -1129,6 +1185,13 @@ final class U2WMainVideoClient {
                 // a fresh H.264 source with stale VideoToolbox output is a decoder stall.
                 // v8.27/v8.28 preserve the same TCP session and wait for the next clean live IDR/epoch.
                 // Older compatible relays retain their bounded legacy reseed behavior.
+                if bytesAreFresh, !slicesRecent, frameAge >= hardRecoveryThreshold {
+                    if now.timeIntervalSince(self.lastSliceGapReport) >= 10 {
+                        self.lastSliceGapReport = now
+                        self.diagnosticRecorder.record("watchdog", "bytes_without_slice_progress", fields: ["frame_age": frameAge, "filter": self.sanitizerSummary])
+                    }
+                    continue
+                }
                 if bytesAreFresh, frameAge >= hardRecoveryThreshold {
                     let mayArm = self.lastDecoderReseedAt.map { now.timeIntervalSince($0) >= 10.0 } ?? true
                     if mayArm {
@@ -1175,6 +1238,7 @@ final class U2WMainVideoClient {
         if manualColorRecoveryInFlight {
             manualColorRecoveryInFlight = false
             manualColorRecoveryStatus = "Phone left foreground • decoder preserved"
+            cancelHistoryFetch()
             worker?.cancelManualColorRecovery(reason: "scene inactive")
         }
         backgroundProbeScene = "Inactive"
@@ -1442,7 +1506,15 @@ final class U2WMainVideoClient {
         }
     }
 
+    private func cancelHistoryFetch() {
+        activeHistoryID = nil
+        startupSnapshotFetchTask?.cancel()
+        startupSnapshotFetchTask = nil
+    }
+
     func stop(reason: String) {
+        cancelHistoryFetch()
+        lastTransportRepair = .distantPast
         guard running || worker != nil else { status = "U2W main video idle"; return }
         running = false
         endBackgroundContinuityTask(reason: "MainVideo stop / \(reason)")
@@ -1662,7 +1734,13 @@ final class U2WMainVideoTCPWorker {
     private var startupBootstrapReadyNotified = false
     private var inPlaceBootstrapRequested = false
     private var manualColorRecoveryRequested = false
-    var onStartupBootstrapBufferingReady: (() -> Void)?
+    private var historyID = UUID()
+    var onLiveHistoryWinner: ((UUID) -> Void)?
+    var onStartupBootstrapBufferingReady: ((UUID) -> Void)?
+    private func requestHistory() {
+        historyID = UUID()
+        onStartupBootstrapBufferingReady?(historyID)
+    }
 
     init(host: String, port: UInt16, startupBootstrapRequested: Bool = false, preferHardwareDecoder: Bool = false) {
         self.host = NWEndpoint.Host(host)
@@ -1855,9 +1933,9 @@ final class U2WMainVideoTCPWorker {
             self.startupBridgeBuffer.removeAll(keepingCapacity: true)
             self.startupBootstrapApplied = false
             self.startupBootstrapBuffering = true
-            self.onPhase?("DECODER_RECOVERY")
+            if !manualColorRecovery { self.onPhase?("DECODER_RECOVERY") }
             self.onDiagnostic?("IN_PLACE_BOOTSTRAP begin same raw TCP; buffering live Annex-B while fetching read-only snapshots reason=\(reason)")
-            self.onStartupBootstrapBufferingReady?()
+            self.requestHistory()
         }
     }
 
@@ -1870,10 +1948,9 @@ final class U2WMainVideoTCPWorker {
             self.inPlaceBootstrapRequested = false
             self.startupBootstrapBuffering = false
             self.startupBootstrapApplied = true
-            let bridge = self.startupBridgeBuffer
             self.startupBridgeBuffer.removeAll(keepingCapacity: false)
             self.onDiagnostic?("MANUAL_COLOR_RECOVERY SKIPPED lifecycle_cancelled_\(reason)_decoder_preserved")
-            self.feedStartupBytes(bridge, generation: self.connectionGeneration, source: "manual-color-lifecycle-preserved")
+
         }
     }
 
@@ -2074,7 +2151,7 @@ final class U2WMainVideoTCPWorker {
                     self.onDiagnostic?("STARTUP_BOOTSTRAP_LIVE_BRIDGE armed on U2WH2648; buffering exact v8.31 live-edge bytes before snapshot fetch")
                     if !self.startupBootstrapReadyNotified {
                         self.startupBootstrapReadyNotified = true
-                        self.onStartupBootstrapBufferingReady?()
+                        self.requestHistory()
                     }
                 }
                 self.onPhase?("WAITING_LIVE_IDR")
@@ -2141,9 +2218,9 @@ final class U2WMainVideoTCPWorker {
         }
     }
 
-    fileprivate func applyStartupBootstrapSnapshots(_ snapshots: [U2WMainVideoBootstrapSnapshot]) {
+    fileprivate func applyStartupBootstrapSnapshots(_ snapshots: [U2WMainVideoBootstrapSnapshot], id: UUID) {
         queue.async { [weak self] in
-            guard let self, self.running, self.startupBootstrapBuffering, !self.startupBootstrapApplied else { return }
+            guard let self, self.running, self.historyID == id, self.startupBootstrapBuffering, !self.startupBootstrapApplied else { return }
             let bridge = self.startupBridgeBuffer
             self.startupBridgeBuffer.removeAll(keepingCapacity: false)
             self.startupBootstrapBuffering = false
@@ -2156,7 +2233,8 @@ final class U2WMainVideoTCPWorker {
             guard !snapshots.isEmpty else {
                 if manual { self.onDiagnostic?("MANUAL_COLOR_RECOVERY SKIPPED no_snapshots_decoder_preserved") }
                 self.onDiagnostic?("STARTUP_BOOTSTRAP_END no snapshots available; flushing \(bridge.count) buffered live bytes and preserving normal WAITING_LIVE_IDR fallback")
-                self.feedStartupBytes(bridge, generation: self.connectionGeneration, source: "live-bridge-no-snapshot")
+                if !inPlace { self.feedStartupBytes(bridge, generation: self.connectionGeneration, source: "live-bridge-no-snapshot") }
+                else if !manual { self.onPhase?("WAITING_FRESH_IDR") }
                 return
             }
 
@@ -2169,7 +2247,8 @@ final class U2WMainVideoTCPWorker {
                   let overlap = Self.bootstrapOverlap(currentSnapshot: current, liveBridge: bridge) else {
                 if manual { self.onDiagnostic?("MANUAL_COLOR_RECOVERY SKIPPED overlap_not_proven_decoder_preserved") }
                 self.onDiagnostic?("STARTUP_BOOTSTRAP_ABORT overlap_not_proven current=\(current?.count ?? 0) bridge=\(bridge.count); snapshots NOT fed; flushing live bridge only")
-                self.feedStartupBytes(bridge, generation: self.connectionGeneration, source: "live-bridge-overlap-fallback")
+                if !inPlace { self.feedStartupBytes(bridge, generation: self.connectionGeneration, source: "live-bridge-overlap-fallback") }
+                else if !manual { self.onPhase?("WAITING_FRESH_IDR") }
                 return
             }
 
@@ -2195,11 +2274,11 @@ final class U2WMainVideoTCPWorker {
                 for nal in splitter.append(current) { _ = probe.processBatch(nal) }
                 let provedIDR = probe.stats.acceptedIDR > 0 &&
                     probe.stats.acceptedSPS > 0 && probe.stats.acceptedPPS > 0 &&
-                    !probe.stats.waitingForReferenceIDR
+                    !probe.stats.waitingForReferenceIDR && LiveMapRecoveryPolicy.canReplayColorHistory(probe.stats)
                 self.onDiagnostic?("MANUAL_COLOR_RECOVERY anchor_probe idr=\(probe.stats.acceptedIDR) sps=\(probe.stats.acceptedSPS) pps=\(probe.stats.acceptedPPS) coherent_previous=\(previousPairIsCoherent ? 1 : 0) bytes_current=\(current.count)")
                 if !provedIDR {
                     self.onDiagnostic?("MANUAL_COLOR_RECOVERY SKIPPED no_validated_idr_decoder_preserved")
-                    self.feedStartupBytes(bridge, generation: self.connectionGeneration, source: "manual-color-no-idr-live-bridge")
+                    // Live bytes were consumed exactly once during the probe.
                     return
                 }
             }
@@ -2264,6 +2343,11 @@ final class U2WMainVideoTCPWorker {
                 if self.startupBootstrapBuffering && !self.startupBootstrapApplied {
                     if self.startupBridgeBuffer.count + data.count <= self.startupBridgeCapBytes {
                         self.startupBridgeBuffer.append(data)
+                        // Only the initial cold start holds bytes. During repair the
+                        // existing parser keeps its cadence and can win the race.
+                        if self.inPlaceBootstrapRequested {
+                            self.feedStartupBytes(data, generation: generation, source: "live-during-history")
+                        }
                     } else {
                         // Fail safe rather than evicting the prefix needed for an exact
                         // overlap. Continue from the already-attached live stream with
@@ -2271,6 +2355,9 @@ final class U2WMainVideoTCPWorker {
                         self.onDiagnostic?("STARTUP_BOOTSTRAP_ABORT bridge_cap_exceeded cap=\(self.startupBridgeCapBytes) buffered=\(self.startupBridgeBuffer.count) incoming=\(data.count); processing buffered live bytes only")
                         self.startupBootstrapBuffering = false
                         self.startupBootstrapApplied = true
+                        let alreadyConsumed = self.inPlaceBootstrapRequested
+                        self.onLiveHistoryWinner?(self.historyID)
+                        if alreadyConsumed && !self.manualColorRecoveryRequested { self.onPhase?("WAITING_FRESH_IDR") }
                         self.inPlaceBootstrapRequested = false
                         if self.manualColorRecoveryRequested {
                             self.manualColorRecoveryRequested = false
@@ -2278,7 +2365,7 @@ final class U2WMainVideoTCPWorker {
                         }
                         let bridge = self.startupBridgeBuffer
                         self.startupBridgeBuffer.removeAll(keepingCapacity: false)
-                        self.feedStartupBytes(bridge, generation: generation, source: "live-bridge-fallback")
+                        if !alreadyConsumed { self.feedStartupBytes(bridge, generation: generation, source: "live-bridge-fallback") }
                         self.feedStartupBytes(data, generation: generation, source: "live-after-bootstrap-fallback")
                     }
                 } else {
@@ -2344,6 +2431,23 @@ final class U2WMainVideoTCPWorker {
                     onDiagnostic?("Lifecycle-paused filter accepted \(accepted.kind); decoder feed intentionally gated")
                 }
                 return
+            }
+            if accepted.kind == .idr, inPlaceBootstrapRequested, startupBootstrapBuffering,
+               LiveMapRecoveryPolicy.startsIDR(accepted.data) {
+                let manual = manualColorRecoveryRequested
+                startupBootstrapBuffering = false
+                startupBootstrapApplied = true
+                inPlaceBootstrapRequested = false
+                manualColorRecoveryRequested = false
+                startupBridgeBuffer.removeAll(keepingCapacity: false)
+                onLiveHistoryWinner?(historyID)
+                onDiagnostic?("LIVE_IDR_WON manual=\(manual) generation=\(generation) history discarded")
+                // Handle the refresh on the same queue before submitting this IDR.
+                // Invalid-session recovery has already recreated its decoder.
+                if manual {
+                    decoder.hardRecoverAwaitingIDR(reason: "manual color live IDR")
+                    onDiagnostic?("MANUAL_COLOR_RECOVERY RESET_ATTEMPTED verified_live_idr_preserved_tcp")
+                }
             }
             if accepted.kind == .idr, waitingForFreshLiveIDRAfterRejectedAnchor {
                 waitingForFreshLiveIDRAfterRejectedAnchor = false

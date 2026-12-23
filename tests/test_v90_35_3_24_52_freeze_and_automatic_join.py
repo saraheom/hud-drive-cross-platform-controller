@@ -33,8 +33,8 @@ def test_initial_monitor_avoids_unneeded_mode_churn():
     assert 'if self.hudU2WCurrentSessionWasReady { return }' in APP
     assert 'if relay.currentSessionReady {' in APP
     assert 'self.startHUDU2WDisplayHealthMonitor()' in APP
-    assert 'let ingressReady = self.hudU2WFrameRelay.connected' in APP
-    assert 'relay.sessionID == "—" || !ingressReady' in APP
+    assert 'Self.recognizesHUDRelay(text)' in APP
+    assert 'relay.sessionID == "—" || !ingressReady' not in APP
     assert 'self.hudU2WDisplayRecoveryCount >= 2' in APP
 
 def test_monitor_cancelled_on_bluetooth_loss_and_manual_stop():

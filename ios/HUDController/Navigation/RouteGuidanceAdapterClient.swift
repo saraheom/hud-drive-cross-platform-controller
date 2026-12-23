@@ -237,7 +237,7 @@ final class RouteGuidanceAdapterClient {
         lastSequenceBySource.removeAll()
         lastSequenceProgressAtBySource.removeAll()
         stagnationConfirmationsBySource.removeAll()
-        staleSequenceBySource.removeAll()
+        // Preserve confirmed stale sequences across a HUD BLE reconnect.
         stalledMovingDistanceMetersBySource.removeAll()
         lastStalledMotionSampleAtBySource.removeAll()
         lastEndpointSuccessAt = nil
@@ -394,7 +394,7 @@ final class RouteGuidanceAdapterClient {
             }
             lastSequenceProgressAtBySource[kind] = now
             stagnationConfirmationsBySource[kind] = 0
-            staleSequenceBySource[kind] = nil
+            if staleSequenceBySource[kind] != snapshot.sequence { staleSequenceBySource[kind] = nil }
             stalledMovingDistanceMetersBySource[kind] = 0
             lastStalledMotionSampleAtBySource[kind] = now
         }
